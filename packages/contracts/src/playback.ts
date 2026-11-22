@@ -119,5 +119,6 @@ export const PLAYBACK_FIXTURE = {
 } as const;
 
 export type * from './knowledge.ts';
+export { PLAYBACK_MOMENT_WINDOW_MS } from './knowledge.ts';
 export type * from './chapters.ts';
 export type * from './summaries.ts';

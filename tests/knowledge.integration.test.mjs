@@ -11,6 +11,7 @@ import { transaction } from '../packages/domain/src/database.ts';
 import { searchTranscript, resolveTranscriptSelection, createSavedItem, listSavedItems, updateSavedItem, deleteSavedItem } from '../packages/domain/src/knowledge.ts';
 import { removeLibraryMedia } from '../packages/domain/src/storage.ts';
 import { listLibrary } from '../packages/domain/src/library.ts';
+import { takeOver, reportPlayback } from '../packages/domain/src/playback.ts';
 
 const url = process.env.YUQU_TEST_DATABASE_URL;
 const pool = url ? new pg.Pool({ connectionString: url, max: 8 }) : null;
@@ -100,6 +101,45 @@ integration('saved answer freezes the completed answer and its per-turn citation
   assert.equal(saved.content.question, '原问题'); assert.deepEqual(saved.content.citations, citations);
   await pool.query("UPDATE yuqu.chat_turns SET answer='另一个答案',citations='[]' WHERE id=$1", [turn]);
   assert.equal((await listSavedItems(pool, owner)).items[0].content.text, '完成的回答 [S1]');
+});
+integration('remember a playing moment without touching playback, including before its transcript is ready', async () => {
+  const owner = await account(), other = await account(), episode = await media(owner);
+  const { snapshot } = await takeOver(pool, owner, { requestId: randomUUID(), expectedGeneration: 0, mediaVersionId: episode.id });
+  await reportPlayback(pool, owner, { ...snapshot, sequence: 1, positionMs: 39900, state: 'playing' });
+  const playback = async () => (await pool.query('SELECT * FROM yuqu.playback_snapshots WHERE user_id=$1', [owner.user.id])).rows[0];
+  const before = await playback();
+  assert.equal(before.state, 'playing');
+  const request = { requestId: randomUUID(), mediaVersionId: episode.id, source: { kind: 'playback-moment', positionMs: 40300 } };
+  const [a, b] = await Promise.all([createSavedItem(pool, owner, request), createSavedItem(pool, owner, request)]);
+  assert.equal(a.id, b.id);
+  assert.deepEqual(a.source, request.source);
+  assert.deepEqual(a.content.segments, []);
+  assert.equal((await listSavedItems(pool, owner)).items.length, 0);
+  assert.equal((await listSavedItems(pool, other, { includeMoments: true })).items.length, 0);
+  await rejectsCode(createSavedItem(pool, other, request), 'MEDIA_NOT_FOUND');
+  await rejectsCode(createSavedItem(pool, owner, { ...request, source: { ...request.source, positionMs: 40900 } }), 'REQUEST_REUSED');
+  await rejectsCode(createSavedItem(pool, owner, { ...request, requestId: randomUUID(), source: { ...request.source, positionMs: 60001 } }), 'INVALID_INPUT');
+
+  const rows = [{ startMs: 30000, endMs: 31600, text: '刚才听到的完整原句。' }, { startMs: 40000, endMs: 43000, text: '还没听完的下一句。' }];
+  await pool.query("INSERT INTO yuqu.transcript_chunks(job_id,chunk_index,start_ms,end_ms,segments,language) VALUES($1,1,30000,60000,$2,'Chinese')", [episode.jobId, JSON.stringify(rows)]);
+  await pool.query("UPDATE yuqu.transcript_jobs SET completed_ms=60000,status='ready' WHERE id=$1", [episode.jobId]);
+  const opts = { includeMoments: true };
+  const pages = await Promise.all([listSavedItems(pool, owner, opts), listSavedItems(pool, owner, opts)]);
+  assert.deepEqual(pages[0].items, pages[1].items);
+  const [resolved] = pages[0].items;
+  assert.equal(resolved.id, a.id);
+  assert.equal(resolved.source.positionMs, request.source.positionMs);
+  assert.equal(resolved.content.text, rows[0].text);
+  assert.deepEqual(resolved.content.segments[0], { id: episode.jobId + ':1:0', ...rows[0] });
+  assert.deepEqual((await createSavedItem(pool, owner, { ...request, requestId: randomUUID() })).content, resolved.content);
+  await pool.query("UPDATE yuqu.transcript_chunks SET segments='[]' WHERE job_id=$1 AND chunk_index=1", [episode.jobId]);
+  assert.deepEqual((await createSavedItem(pool, owner, request)).content, resolved.content);
+  assert.deepEqual(await playback(), before);
+  await removeLibraryMedia(pool, owner, episode.id, 'audio');
+  const archived = (await listSavedItems(pool, owner, opts)).items[0];
+  assert.equal(archived.audioAvailable, false);
+  assert.deepEqual(archived.content, resolved.content);
+  await rejectsCode(createSavedItem(pool, owner, { ...request, requestId: randomUUID() }), 'MEDIA_AUDIO_REMOVED');
 });
 integration('saved pagination handles timestamp ties and creation racing with full deletion leaves no orphan', async () => {
   const owner = await account(), item = await media(owner, 30000);

@@ -8,6 +8,7 @@ import { LibraryPanel } from './library-panel';
 import { TranscriptPanel } from './transcript-panel';
 import { ChatPanel } from './chat-panel';
 import { SavedPanel } from './saved-panel';
+import { RememberMoment } from './remember-moment';
 import { time, type QuestionSelection, type SourceLocation } from './knowledge-ui';
 
 function formatTime(seconds: number) {
@@ -185,6 +186,9 @@ export function PlaybackCheck() {
         <label className="loop"><input type="checkbox" checked={view.looping} disabled={!session.canControl || session.busy}
           onChange={event => session.setLooping(event.target.checked)} />循环</label>
       </div>
+      {session.account ? <RememberMoment key={session.account.session.id} capture={session.captureMoment}
+        available={!!session.snapshot && (session.own || !session.stale)} busy={session.busy}
+        onSaved={() => setSavedRevision(value => value + 1)} /> : null}
       <div className="sync-status"><span role="status" data-testid="sync-status">{session.connection}{session.stale ? ' · 进度已过期，等待设备更新' : ''}</span>
         {session.account ? <button className="text-button" onClick={session.reconnect} disabled={session.busy}>重新连接</button> : null}
       </div>

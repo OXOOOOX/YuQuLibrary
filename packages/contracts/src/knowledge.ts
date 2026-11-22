@@ -10,7 +10,13 @@ export interface TranscriptSearchPage {
   results: TranscriptSearchHit[]; nextCursor: string | null; partial: boolean;
 }
 export interface AnswerSavedSource { kind: 'answer'; turnId: string }
-export type SavedItemSource = TranscriptSelectionSource | AnswerSavedSource;
+export interface PlaybackMomentSource {
+  kind: 'playback-moment'; positionMs: number;
+  /** Present after the transcript covering this position has been attached, even for a silent interval. */
+  transcriptJobId?: string; throughMs?: number;
+}
+export const PLAYBACK_MOMENT_WINDOW_MS = 30_000;
+export type SavedItemSource = TranscriptSelectionSource | AnswerSavedSource | PlaybackMomentSource;
 export interface SavedContent {
   text: string; question?: string; segments: TranscriptSegment[]; citations: ChatCitation[];
 }

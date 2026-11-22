@@ -176,11 +176,18 @@ test('web follows the phone silently and an explicit sentence tap starts continu
     assert.equal(harness.audio.currentTime, 32);
     assert.equal(harness.audio.paused, false);
     harness.audio.currentTime = 37;
+    assert.deepEqual(harness.api.captureMoment(), { mediaVersionId: 'media-a', title: '原节目', positionMs: 37000 });
+    assert.equal(harness.audio.paused, false, 'capturing must leave playback running');
+    assert.equal(harness.requests.length, 1, 'capturing must not take ownership again');
+    harness.audio.seeking = true;
+    assert.equal(harness.api.captureMoment(), null);
+    harness.audio.seeking = false;
     harness.api.mediaChanged();
     assert.equal(harness.audio.paused, false);
     assert.equal(harness.api.returnPoint, null);
 
     harness.emitPlayback({ ...phone, revision: 4, generation: 4 });
+    assert.equal(harness.api.captureMoment(), null, 'a different, not-yet-displayed episode cannot be captured');
     await harness.settle();
     assert.equal(harness.audio.paused, true);
     assert.equal(harness.api.following, true);
@@ -202,11 +209,14 @@ test('the remote playback clock respects speed, loop boundaries and stale sample
       return harness.api.view.position;
     }
     assert.equal(await display({ revision: 2, positionMs: 30000 }), 34);
+    assert.equal(harness.api.captureMoment()?.positionMs, 34000);
     assert.equal(await display({ revision: 3, positionMs: 237000, looping: true }), 1);
+    assert.equal(harness.api.captureMoment()?.positionMs, 1000);
     assert.equal(await display({ revision: 4, positionMs: 237000 }), 240);
     assert.equal(await display({ revision: 5, positionMs: 19000, state: 'paused' }), 19);
     assert.equal(await display({ revision: 6, positionMs: 30000, updatedAt: new Date(Date.now() - 12000).toISOString() }), 30);
     assert.equal(harness.api.stale, true);
+    assert.equal(harness.api.captureMoment(), null, 'stale remote progress cannot create a bookmark');
     assert.equal(harness.audio.paused, true);
     assert.deepEqual(harness.requests, []);
   } finally { Date.now = realNow; await harness?.cleanup(); }

@@ -7,6 +7,7 @@ export function GET(request: Request) {
   return api(async () => {
     const account = await currentAccount(request), query = new URL(request.url).searchParams;
     return json(await listSavedItems(database(), account, { mediaVersionId: query.get('mediaVersionId') ?? undefined,
+      includeMoments: query.get('capabilities')?.split(',').includes('playback-moment-v1'),
       cursor: query.get('cursor') ?? undefined, limit: query.has('limit') ? Number(query.get('limit')) : undefined }));
   });
 }

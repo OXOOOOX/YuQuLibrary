@@ -191,6 +191,9 @@ summary { cursor: pointer; color: #595959; }
 .persistent-player .controls { gap: 7px; }
 .persistent-player .controls button, .persistent-player select { padding: 7px 10px; }
 .persistent-player .sync-status { margin-top: 6px; }
+.remember-moment { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+.remember-moment button { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; min-height: 36px; padding: 6px 10px; }
+.remember-moment span { overflow-wrap: anywhere; }
 .persistent-player > .muted { font-size: 12px; }
 .library-detail, .listening-detail { display: grid; gap: 16px; }
 .reading-heading { padding: 0; }

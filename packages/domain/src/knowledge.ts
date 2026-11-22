@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolClient } from 'pg';
 import type { AccountSession, ChatCitation, TranscriptSegment } from '@yuqu/contracts';
-import type { SavedContent, SavedItem, SavedItemSource, SavedItemsPage, TranscriptSearchHit, TranscriptSearchPage, TranscriptSelectionSource, TranscriptSnapshot } from '../../contracts/src/knowledge.ts';
+import { PLAYBACK_MOMENT_WINDOW_MS, type PlaybackMomentSource, type SavedContent, type SavedItem, type SavedItemSource, type SavedItemsPage, type TranscriptSearchHit, type TranscriptSearchPage, type TranscriptSelectionSource, type TranscriptSnapshot } from '../../contracts/src/knowledge.ts';
 import { requireSession } from './auth.ts';
 import { transaction } from './database.ts';
 import { authorizedMedia } from './library.ts';
@@ -118,6 +118,38 @@ function noteValue(value: unknown): string {
 const savedSelect = `SELECT s.*,m.title AS media_title,m.audio_available,s.created_at::text AS page_time
   FROM yuqu.saved_items s JOIN yuqu.media_versions m ON m.id=s.media_version_id`;
 
+// Only include whole sentences the listener has heard inside the captured audio window.
+function momentContent(segments: TranscriptSegment[], positionMs: number): SavedContent {
+  const startMs = Math.max(0, positionMs - PLAYBACK_MOMENT_WINDOW_MS);
+  const selected: TranscriptSegment[] = [];
+  let characters = 0;
+  for (let index = segments.length - 1; index >= 0 && selected.length < 32; index--) {
+    const segment = segments[index];
+    if (segment.startMs < startMs || segment.endMs > positionMs || segment.endMs <= startMs) continue;
+    if (characters + segment.text.length > 16000) break;
+    selected.push(segment);
+    characters += segment.text.length;
+  }
+  selected.reverse();
+  return { segments: selected, text: selected.map(segment => segment.text).join('\n'), citations: [] };
+}
+
+type MomentTranscriptCache = { latest?: Awaited<ReturnType<typeof readSnapshot>> };
+async function attachMomentTranscript(db: PoolClient, account: AccountSession, mediaId: string, source: PlaybackMomentSource,
+  cache?: MomentTranscriptCache) {
+  let context = cache?.latest?.media.id === mediaId ? cache.latest : undefined;
+  if (!context) {
+    const { rows } = await db.query(`SELECT id,completed_ms FROM yuqu.transcript_jobs WHERE user_id=$1 AND media_version_id=$2
+      AND completed_ms > 0 AND (completed_ms >= $3 OR status='ready')`, [account.user.id, mediaId, source.positionMs]);
+    if (!rows.length) return null;
+    context = await readSnapshot(db, account, mediaId, { transcriptJobId: rows[0].id, throughMs: rows[0].completed_ms });
+    // A page may span fifty long episodes. Reuse consecutive moments without retaining every full transcript.
+    if (cache) cache.latest = context;
+  }
+  if (source.positionMs > context.snapshot.throughMs && context.transcript.status !== 'ready') return null;
+  return { source: { ...source, ...context.snapshot }, content: momentContent(context.segments, source.positionMs) };
+}
+
 export async function createSavedItem(pool: Pool, account: AccountSession, input: unknown): Promise<SavedItem> {
   const value = object(input), requestId = uuid(value.requestId), mediaId = value.mediaVersionId;
   if (typeof mediaId !== 'string' || mediaId.length > 100) throw invalid('资料标识无效。');
@@ -125,7 +157,8 @@ export async function createSavedItem(pool: Pool, account: AccountSession, input
   let source: SavedItemSource;
   if (rawSource.kind === 'transcript-selection') source = selectionSource(rawSource);
   else if (rawSource.kind === 'answer') source = { kind: 'answer', turnId: uuid(rawSource.turnId) };
-  else throw invalid('请选择文稿片段或已完成的回答。');
+  else if (rawSource.kind === 'playback-moment') source = { kind: 'playback-moment', positionMs: integer(rawSource.positionMs, 0, MAX_POSITION) };
+  else throw invalid('收藏来源无效。');
   const intent = { mediaVersionId: mediaId, source, note };
   return transaction(pool, async db => {
     await requireSession(db, account);
@@ -138,7 +171,14 @@ export async function createSavedItem(pool: Pool, account: AccountSession, input
       return savedView(previous);
     }
     let content: SavedContent;
-    if (source.kind === 'transcript-selection') {
+    let savedSource = source;
+    if (source.kind === 'playback-moment') {
+      if (!media.audio_available) throw new AppError(409, 'MEDIA_AUDIO_REMOVED', '这期音频已清理。');
+      if (source.positionMs > media.duration_ms) throw invalid('标记位置超过节目时长。');
+      const resolved = await attachMomentTranscript(db, account, mediaId, source);
+      savedSource = resolved?.source ?? source;
+      content = resolved?.content ?? { text: '', segments: [], citations: [] };
+    } else if (source.kind === 'transcript-selection') {
       const selected = await resolveTranscriptSelection(db, account, mediaId, source);
       content = { text: selected.segments.map(segment => segment.text).join('\n'), segments: selected.segments, citations: [] };
     } else {
@@ -149,34 +189,52 @@ export async function createSavedItem(pool: Pool, account: AccountSession, input
     }
     const saved = (await db.query(`INSERT INTO yuqu.saved_items(id,user_id,media_version_id,request_id,request_intent,kind,source_snapshot,content_snapshot,note)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`, [randomUUID(), account.user.id, mediaId, requestId, JSON.stringify(intent),
-      source.kind === 'answer' ? 'answer' : 'excerpt', JSON.stringify(source), JSON.stringify(content), note])).rows[0];
+      source.kind === 'answer' ? 'answer' : 'excerpt', JSON.stringify(savedSource), JSON.stringify(content), note])).rows[0];
     return savedView({ ...saved, media_title: media.title, audio_available: media.audio_available });
   });
 }
 
-export async function listSavedItems(pool: Pool, account: AccountSession, options: { mediaVersionId?: string; cursor?: string; limit?: number } = {}): Promise<SavedItemsPage> {
+export async function listSavedItems(pool: Pool, account: AccountSession, options: { mediaVersionId?: string; cursor?: string; limit?: number; includeMoments?: boolean } = {}): Promise<SavedItemsPage> {
   const limit = integer(options.limit ?? 20, 1, 50), mediaId = options.mediaVersionId ?? null;
+  const includeMoments = options.includeMoments === true;
   if (mediaId !== null && (typeof mediaId !== 'string' || !mediaId || mediaId.length > 100)) throw invalid('资料标识无效。');
   let afterAt: string | null = null, afterId: string | null = null;
   if (options.cursor) {
     const cursor = decodeCursor(options.cursor);
-    if (cursor.v !== 1 || cursor.mediaId !== mediaId || typeof cursor.at !== 'string' || cursor.at.length > 64 || !Number.isFinite(Date.parse(cursor.at))) throw invalid('收藏分页无效，请重新打开。');
+    if (cursor.v !== 1 || (cursor.includeMoments ?? false) !== includeMoments || cursor.mediaId !== mediaId || typeof cursor.at !== 'string' || cursor.at.length > 64 || !Number.isFinite(Date.parse(cursor.at))) throw invalid('收藏分页无效，请重新打开。');
     afterAt = cursor.at; afterId = uuid(cursor.id);
   }
   return transaction(pool, async db => {
     await requireSession(db, account);
     if (mediaId) await authorizedMedia(db, account, mediaId);
     const rows = (await db.query(`${savedSelect} WHERE s.user_id=$1 AND ($2::text IS NULL OR s.media_version_id=$2)
-      AND ($3::timestamptz IS NULL OR (s.created_at,s.id)<($3::timestamptz,$4::uuid)) ORDER BY s.created_at DESC,s.id DESC LIMIT $5`,
-      [account.user.id, mediaId, afterAt, afterId, limit + 1])).rows;
+      AND ($3::timestamptz IS NULL OR (s.created_at,s.id)<($3::timestamptz,$4::uuid))
+      AND ($6::boolean OR s.source_snapshot->>'kind' <> 'playback-moment') ORDER BY s.created_at DESC,s.id DESC LIMIT $5`,
+      [account.user.id, mediaId, afterAt, afterId, limit + 1, includeMoments])).rows;
+    const snapshots: MomentTranscriptCache = {};
     const items: SavedItem[] = []; let bytes = 0;
     for (const row of rows.slice(0, limit)) {
-      const item = savedView(row), size = Buffer.byteLength(JSON.stringify(item));
+      const item = savedView(row);
+      if (item.source.kind === 'playback-moment' && item.source.throughMs === undefined) {
+        const resolved = await attachMomentTranscript(db, account, item.mediaVersionId, item.source, snapshots);
+        if (resolved) {
+          // A pending bookmark is filled once. Concurrent reads keep the first frozen result and never overwrite a note.
+          const updated = await db.query(`UPDATE yuqu.saved_items SET source_snapshot=$3,content_snapshot=$4
+            WHERE id=$1 AND user_id=$2 AND NOT (source_snapshot ? 'throughMs')`,
+            [item.id, account.user.id, JSON.stringify(resolved.source), JSON.stringify(resolved.content)]);
+          if (updated.rowCount) Object.assign(item, resolved);
+          else {
+            const current = (await db.query(`${savedSelect} WHERE s.id=$1 AND s.user_id=$2`, [item.id, account.user.id])).rows[0];
+            if (current) Object.assign(item, savedView(current));
+          }
+        }
+      }
+      const size = Buffer.byteLength(JSON.stringify(item));
       if (items.length && bytes + size > 200000) break;
       items.push(item); bytes += size;
     }
     const last = rows[items.length - 1];
-    return { items, nextCursor: rows.length > items.length && last ? encodeCursor({ v: 1, mediaId, at: last.page_time, id: last.id }) : null };
+    return { items, nextCursor: rows.length > items.length && last ? encodeCursor({ v: 1, mediaId, includeMoments, at: last.page_time, id: last.id }) : null };
   });
 }
 

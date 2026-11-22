@@ -45,6 +45,12 @@ interface RestoreAttempt {
   mediaVersionId: string; positionMs: number; speed: number; looping: boolean; playing: boolean;
 }
 const FIXTURE_MEDIA = 'fixture-pcm-v1';
+const FOLLOWING_FRESH_MS = 10000;
+
+function followingPosition(snapshot: SyncedPlayback, elapsedMs: number): number {
+  const projected = snapshot.positionMs + elapsedMs * snapshot.speed;
+  return elapsedMs > 0 && snapshot.looping && snapshot.durationMs > 0 ? projected % snapshot.durationMs : Math.min(projected, snapshot.durationMs);
+}
 const fixtureSource = '/audio/playback-check.wav';
 
 function waitForMedia(audio: HTMLAudioElement, ready: () => boolean, event: string, signal: AbortSignal) {
@@ -630,7 +636,7 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     activation.generation === snapshot.generation && activation.playbackSessionId === snapshot.playbackSessionId;
   const following = !!account && !own;
   const elapsed = snapshot ? Math.max(0, now - Date.parse(snapshot.updatedAt)) : 0;
-  const stale = !!account && snapshot?.state === 'playing' && elapsed > 10000;
+  const stale = !!account && snapshot?.state === 'playing' && elapsed > FOLLOWING_FRESH_MS;
   const projecting = following && snapshot?.state === 'playing' && !stale;
   useEffect(() => {
     if (!projecting) return;
@@ -640,13 +646,34 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     refresh(); document.addEventListener('visibilitychange', refresh);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
   }, [projecting]);
-  const projectedMs = (snapshot?.positionMs ?? 0) + (projecting && !busy && Number.isFinite(elapsed) ? elapsed * snapshot!.speed : 0);
   const view = (following || busy) && snapshot ? {
-    position: (snapshot.looping && snapshot.durationMs > 0 ? projectedMs % snapshot.durationMs : Math.min(projectedMs, snapshot.durationMs)) / 1000,
+    position: followingPosition(snapshot, projecting && !busy && Number.isFinite(elapsed) ? elapsed : 0) / 1000,
     duration: snapshot.durationMs / 1000, speed: snapshot.speed,
     looping: snapshot.looping, playing: snapshot.state === 'playing'
   } : local;
-  return { account, snapshot, loading, busy, error, setError, connection, own, following, view, stale,
+  function captureMoment() {
+    const current = snapshotRef.current;
+    if (!current || !account || accountRef.current?.session.id !== account.session.id || busy ||
+      takingOver.current !== null || preparing.current || replayInFlight.current || !snapshot ||
+      current.mediaVersionId !== snapshot.mediaVersionId || current.generation !== snapshot.generation ||
+      current.playbackSessionId !== snapshot.playbackSessionId || !Number.isSafeInteger(current.durationMs) || current.durationMs <= 0) return null;
+    let positionMs: number;
+    if (ownsPlayback()) {
+      const audio = player.current;
+      if (!audio || loadedMediaId.current !== current.mediaVersionId || audio.readyState < 1 || audio.seeking || audio.error) return null;
+      positionMs = Math.round(audio.currentTime * 1000);
+    } else {
+      if (!connected.current || current.state === 'error' || current.state === 'idle' ||
+        !Number.isSafeInteger(current.positionMs) || current.positionMs < 0 || current.positionMs > current.durationMs ||
+        !Number.isFinite(current.speed) || current.speed <= 0) return null;
+      const age = current.state === 'playing' ? Math.max(0, Date.now() - Date.parse(current.updatedAt)) : 0;
+      if (!Number.isFinite(age) || age > FOLLOWING_FRESH_MS) return null;
+      positionMs = Math.round(followingPosition(current, age));
+    }
+    if (!Number.isSafeInteger(positionMs) || positionMs < 0) return null;
+    return { mediaVersionId: current.mediaVersionId, positionMs: Math.min(current.durationMs, positionMs), title: current.title || '当前节目' };
+  }
+  return { account, snapshot, loading, busy, error, setError, connection, own, following, view, stale, captureMoment,
     canControl: !loading && (!account || own), mediaChanged, playHere, seek, setSpeed, setLooping,
     requestCode, verifyCode, logout, reconnect, refreshPlayback, replayCitation, restorePlayback, continuePlayback, returnPoint, clearReturnPoint };
 }

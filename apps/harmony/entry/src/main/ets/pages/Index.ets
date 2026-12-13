@@ -1224,7 +1224,7 @@ struct Index {
         Button('添加').id('library-toggle').height(44).fontSize(14)
           .padding({ left: 18, right: 18 }).borderRadius(22)
           .backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary'))
-          .accessibilityText('添加音频、播客或 B 站资料')
+          .accessibilityText('添加音频、播客、B 站或抖音资料')
           .onClick(() => {
             this.importOpen = true;
           })
@@ -1233,7 +1233,7 @@ struct Index {
             dragBar: true,
             showClose: true,
             backgroundColor: $r('app.color.yuqu_surface'),
-            title: { title: '添加资料', subtitle: '音频、播客与 B 站' }
+            title: { title: '添加资料', subtitle: '音频、播客、B 站与抖音' }
           })
       }.width('100%')
 
@@ -1315,7 +1315,7 @@ struct Index {
       Column({ space: 18 }) {
         Column({ space: 9 }) {
           Text('粘贴链接').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.yuqu_ink'))
-          TextInput({ text: this.importUrl, placeholder: '音频链接、RSS、BV 号或 B 站分享文本' }).id('library-import-url')
+          TextInput({ text: this.importUrl, placeholder: '音频、RSS、BV 号或抖音、B 站分享文本' }).id('library-import-url')
             .maxLength(2048).height(48).fontSize(15).borderRadius(12)
             .backgroundColor($r('app.color.yuqu_subtle')).fontColor($r('app.color.yuqu_ink'))
             .placeholderColor($r('app.color.yuqu_muted')).enabled(!this.account.libraryBusy)
@@ -1325,7 +1325,7 @@ struct Index {
             .backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary'))
             .enabled(!this.account.libraryBusy && this.importUrl.trim().length > 0)
             .onClick(() => { void AccountSync.getInstance().previewFeed(this.importUrl); })
-          Text('先查看内容，再选择要导入的节目或分 P。')
+          Text('抖音和 B 站可粘贴整段分享文本，预览后导入公开视频的独立音轨。')
             .fontSize(13).lineHeight(21).fontColor($r('app.color.yuqu_muted'))
         }.width('100%').alignItems(HorizontalAlign.Start)
 

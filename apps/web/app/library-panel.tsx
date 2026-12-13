@@ -7,7 +7,7 @@ interface ImportJob {
   id: string; title: string; sourceUrl: string; status: 'queued' | 'downloading' | 'ready' | 'failed';
   attempts: number; error: string | null; mediaVersionId: string | null; createdAt: string;
 }
-interface FeedPreview { kind: 'audio' | 'rss' | 'bilibili'; title: string; episodes: { url: string; title: string }[] }
+interface FeedPreview { kind: 'audio' | 'rss' | 'bilibili' | 'douyin'; title: string; episodes: { url: string; title: string }[] }
 const stateLabel = { queued: '等待处理', downloading: '正在下载', ready: '已可播放', failed: '导入失败' };
 
 async function api<T>(path: string, signal: AbortSignal, body?: unknown): Promise<T> {
@@ -128,12 +128,12 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
         {usage.reservedBytes || usage.reclaimingBytes ? <span className="muted">下载预留 {bytes(usage.reservedBytes)} · 待回收 {bytes(usage.reclaimingBytes)}</span> : null}
       </div> : null}
       <form className="import-form" onSubmit={event => { void submit(event); }}>
-        <label className="field"><span>粘贴音频、播客 RSS 或 B 站链接</span>
+        <label className="field"><span>粘贴音频、播客 RSS、B 站或抖音链接</span>
           <input type="text" inputMode="url" aria-label="导入链接" required maxLength={2048} placeholder="https://…" value={url} disabled={busy}
             onChange={event => { setUrl(event.target.value); setPreview(null); setError(''); setNotice(''); }} /></label>
         {preview?.kind === 'audio' ? <label className="field"><span>标题（可选）</span><input aria-label="音频标题" maxLength={240} value={title} disabled={busy} onChange={event => setTitle(event.target.value)} /></label> : null}
         <button type="submit" className="primary" disabled={busy || !url.trim()}>{busy ? '正在识别…' : '识别并预览'}</button>
-        <p className="muted">支持公开 B 站视频音轨、RSS 和 MP3、M4A、AAC、WAV，每集最多 100 MB、4 小时。下载后可收听，文稿自动转写。B 站可整段粘贴带标题的分享文本，也支持 BV 号、完整视频链接和 b23.tv 短链接。</p>
+        <p className="muted">抖音和 B 站可直接粘贴整段分享文本、短链接或完整视频链接，B 站也支持 BV 号。仅导入公开视频的独立音轨。另支持 RSS、MP3、M4A、AAC、WAV。每集最多 100 MB、4 小时，下载后自动生成文稿。</p>
       </form>
       {notice ? <p role="status" className="muted">{notice}</p> : null}
       {error ? <p role="alert" className="error">{error}</p> : null}

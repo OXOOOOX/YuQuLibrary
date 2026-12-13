@@ -7,6 +7,7 @@ import { object, uuid, invalid } from './validation.ts';
 import { AppError } from './errors.ts';
 import { openRemote, parseFeed, sourceUrl } from './remote.ts';
 import { isBilibiliUrl, isBilibiliShortUrl, parseBilibiliUrl, previewBilibili, resolveBilibiliSource } from './bilibili.ts';
+import { isDouyinUrl, parseDouyinUrl, resolveDouyinAudio, resolveDouyinSource } from './douyin.ts';
 import { assertStorageCapacity, enqueueCleanup, MAX_IMPORT_BYTES, readStorageUsage, STORAGE_KEY } from './storage-limits.ts';
 
 type Row = Record<string, any>;
@@ -40,6 +41,14 @@ export async function createImport(pool: Pool, profile: AccountSession, input: u
     const source = await (options.resolveSource ?? resolveBilibiliSource)(suppliedUrl, options.signal ?? AbortSignal.timeout(20_000));
     url = parseBilibiliUrl(source.url).url;
   } else if (isBilibiliUrl(suppliedUrl)) url = parseBilibiliUrl(suppliedUrl).url;
+  else if (isDouyinUrl(suppliedUrl)) {
+    const source = parseDouyinUrl(suppliedUrl);
+    if (source.itemId) url = source.url;
+    else {
+      await reservePreview(pool, profile);
+      url = (await resolveDouyinSource(source.url, options.signal ?? AbortSignal.timeout(20_000))).url;
+    }
+  }
   const title = typeof value.title === 'string' ? value.title.trim().slice(0, 300) : '';
   const sourceHash = createHash('sha256').update(url).digest('hex');
   return transaction(pool, async db => {
@@ -80,7 +89,7 @@ export async function reservePreview(pool: Pool, profile: AccountSession): Promi
   });
 }
 
-export interface ImportPreview { kind: 'audio' | 'rss' | 'bilibili'; title: string; episodes: { title: string; url: string }[] }
+export interface ImportPreview { kind: 'audio' | 'rss' | 'bilibili' | 'douyin'; title: string; episodes: { title: string; url: string }[] }
 export function normalizeImportUrl(value: unknown): string {
   if (typeof value === 'string' && value.length <= 2048) {
     const text = value.trim();
@@ -92,7 +101,7 @@ export function normalizeImportUrl(value: unknown): string {
     if (links.length > 1) throw new AppError(400, 'IMPORT_SOURCE_INVALID', '请一次粘贴一个链接。');
     if (links.length === 1) {
       const url = links[0][1].replace(/^https\\:/i, 'https:').replace(/["'”」】。，！？]+$/u, '');
-      if (isBilibiliUrl(url)) return sourceUrl(url).href;
+      if (isBilibiliUrl(url) || isDouyinUrl(url)) return sourceUrl(url).href;
     }
   }
   return sourceUrl(value).href;
@@ -101,6 +110,13 @@ export function normalizeImportUrl(value: unknown): string {
 export async function previewImportSource(input: unknown, signal: AbortSignal, open: typeof openRemote = openRemote): Promise<ImportPreview> {
   const url = normalizeImportUrl(input);
   if (isBilibiliUrl(url)) return { kind: 'bilibili', ...await previewBilibili(url, signal) };
+  if (isDouyinUrl(url)) {
+    const video = await resolveDouyinAudio(url, signal, open);
+    const seconds = Math.round(video.durationMs / 1000);
+    const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    return { kind: 'douyin', title: ['抖音', video.author, duration].filter(Boolean).join(' · '),
+      episodes: [{ title: video.title, url: video.url }] };
+  }
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(20000)]), response = await open(url, bounded);
   try {
     const contentType = String(response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
@@ -169,7 +185,8 @@ export async function renewImport(pool: Pool, item: ClaimedImport): Promise<bool
   return !!(await pool.query("UPDATE yuqu.import_jobs SET lease_until=now()+interval '90 seconds',updated_at=now() WHERE id=$1 AND lease_id=$2 AND status='downloading' AND lease_until>now()", [item.id, item.leaseId])).rowCount;
 }
 export interface ImportedFile { storageKey: string; mimeType: string; byteSize: number; sha256: string; durationMs: number;
-  source?: { kind: 'bilibili'; url: string; title: string; bvid: string; cid: number; page: number } }
+  source?: { kind: 'bilibili'; url: string; title: string; bvid: string; cid: number; page: number } |
+    { kind: 'douyin'; url: string; title: string; itemId: string } }
 export async function completeImport(pool: Pool, item: ClaimedImport, file: ImportedFile): Promise<boolean> {
   return transaction(pool, async db => {
     await db.query('SELECT id FROM yuqu.users WHERE id=$1 FOR NO KEY UPDATE', [item.userId]);

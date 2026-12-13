@@ -236,6 +236,22 @@ integration('Cookie write origin enforcement, invalid Bearer precedence, JSON si
 });
 
 const importedFile = () => ({ storageKey: `${randomUUID()}-${randomUUID()}.media`, byteSize: 10, mimeType: 'audio/mpeg', sha256: 'a'.repeat(64), durationMs: 300000 });
+integration('Douyin canonical identity deduplicates and queues audio-only transcription', async () => {
+  const account = await login(), itemId = '7718628635150997658';
+  const url = `https://www.douyin.com/video/${itemId}`;
+  const first = await createImport(pool, account, { url: `分享 https://www.iesdouyin.com/share/video/${itemId}/?share_sign=private` });
+  assert.equal(first.sourceUrl, url);
+  assert.equal((await createImport(pool, account, { url })).id, first.id);
+  const claimed = await claimImport(pool);
+  assert.equal(claimed.id, first.id);
+  const source = { kind: 'douyin', url, title: '作品标题', itemId };
+  assert.ok(await completeImport(pool, claimed, { ...importedFile(), mimeType: 'audio/mp4', source }));
+  const [imported] = await listImports(pool, account);
+  assert.deepEqual((await mediaFile(pool, account, imported.mediaVersionId)).source, source);
+  const job = await pool.query('SELECT status FROM yuqu.transcript_jobs WHERE media_version_id=$1', [imported.mediaVersionId]);
+  assert.deepEqual(job.rows, [{ status: 'queued' }]);
+});
+
 integration('Bili canonical parts deduplicate and source identity persists with the automatic transcript task', async () => {
   const account=await login();
   const first=await createImport(pool,account,{url:'https://bilibili.com/video/BV1bK411W797/?p=1&spm_id_from=share'});

@@ -59,6 +59,7 @@ function strongEtag(value: unknown): string | null {
 
 export interface DownloadProgress { receivedBytes: number; expectedBytes: number | null; connections: number }
 export interface DownloadResult { byteSize: number; sha256: string; connections: number }
+type DownloadOptions = Pick<RemoteOptions, 'site'> & { backupUrl?: string };
 export interface DownloadFile {
   write(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesWritten: number }>;
   close(): Promise<void>;
@@ -73,11 +74,13 @@ interface DownloadDependencies {
 /** Tests inject transport and file operations; production downloadMedia always uses openRemote. */
 export function createMediaDownloader({ openTransport = openRemote, openFile = open }: DownloadDependencies = {}) {
   return async function download(url: string, path: string, signal: AbortSignal,
-    onProgress?: (progress: DownloadProgress) => void, options?: Pick<RemoteOptions, 'site'>): Promise<DownloadResult> {
+    onProgress?: (progress: DownloadProgress) => void, options?: DownloadOptions): Promise<DownloadResult> {
     checkAbort(signal);
     let file: DownloadFile;
     try { file = await openFile(path, 'wx'); } catch { throw failure('MEDIA_STORAGE_WRITE_FAILED'); }
     const digest = createHash('sha256');
+    const site = options?.site ? { site: options.site } : undefined;
+    let initialUrl = url;
     let byteSize = 0, expectedBytes: number | null = null, etag: string | null = null;
     let finalUrl: string | null = null, connections = 0, result: DownloadResult | undefined, problem: AppError | undefined;
     const progress = () => {
@@ -93,8 +96,8 @@ export function createMediaDownloader({ openTransport = openRemote, openFile = o
         try {
           connections++;
           progress();
-          response = await openTransport(finalUrl ?? url, signal,
-            resuming ? { ...options, range: { start: byteSize, etag: etag! } } : options);
+          response = await openTransport(finalUrl ?? initialUrl, signal,
+            resuming ? { ...site, range: { start: byteSize, etag: etag! } } : site);
           checkAbort(signal);
           signal.addEventListener('abort', abortResponse, { once: true });
           const contentLength = lengthHeader(response.headers['content-length']);
@@ -138,6 +141,11 @@ export function createMediaDownloader({ openTransport = openRemote, openFile = o
           break;
         } catch (error) {
           checkAbort(signal);
+          if (connections === 1 && !response && options?.site === 'douyin' && options.backupUrl &&
+              (codeOf(error) === 'REMOTE_HTTP_STATUS' || transientCodes.has(codeOf(error)))) {
+            initialUrl = options.backupUrl;
+            continue;
+          }
           if (connections < MAX_CONNECTIONS && byteSize > 0 && expectedBytes !== null && byteSize < expectedBytes && etag !== null &&
               transientCodes.has(codeOf(error))) continue;
           throw safeError(error);
@@ -159,6 +167,6 @@ export function createMediaDownloader({ openTransport = openRemote, openFile = o
 
 const defaultDownloader = createMediaDownloader();
 export async function downloadMedia(url: string, path: string, signal: AbortSignal,
-  onProgress?: (progress: DownloadProgress) => void, options?: Pick<RemoteOptions, 'site'>): Promise<DownloadResult> {
+  onProgress?: (progress: DownloadProgress) => void, options?: DownloadOptions): Promise<DownloadResult> {
   return defaultDownloader(url, path, signal, onProgress, options);
 }

@@ -6,6 +6,7 @@ import { downloadMedia } from './download.ts';
 import { claimImport, renewImport, completeImport, failImport } from './library.ts';
 import { AppError } from './errors.ts';
 import { isBilibiliUrl, resolveBilibiliAudio, parseBilibiliUrl } from './bilibili.ts';
+import { isDouyinUrl, resolveDouyinAudio } from './douyin.ts';
 
 export function storageDirectory(): string {
   const path = process.env.MEDIA_STORAGE_DIR;
@@ -55,13 +56,17 @@ export async function ingestOne(pool: Pool): Promise<boolean> {
     await mkdir(directory, { recursive: true });
     phase = 'resolve';
     const video = isBilibiliUrl(item.sourceUrl) ? await resolveBilibiliAudio(item.sourceUrl, controller.signal) : null;
+    const douyin = isDouyinUrl(item.sourceUrl) ? await resolveDouyinAudio(item.sourceUrl, controller.signal) : null;
+    const source = video ? { kind: 'bilibili' as const, url: parseBilibiliUrl(item.sourceUrl).url, title: video.title,
+      bvid: video.bvid, cid: video.cid, page: video.page } : douyin ? { kind: 'douyin' as const, url: douyin.url,
+      title: douyin.title, itemId: douyin.itemId } : undefined;
     phase = 'download';
-    const downloaded = await downloadMedia(video?.audioUrl ?? item.sourceUrl, partial, controller.signal, progress => {
+    const downloaded = await downloadMedia(video?.audioUrl ?? douyin?.audioUrl ?? item.sourceUrl, partial, controller.signal, progress => {
       receivedBytes = progress.receivedBytes; expectedBytes = progress.expectedBytes;
       if (connections !== progress.connections) console.info(JSON.stringify({ event: 'ingestion_connection', jobId: item.id,
         connection: progress.connections, receivedBytes, expectedBytes }));
       connections = progress.connections;
-    }, video ? { site: 'bilibili' } : undefined);
+    }, source ? { site: source.kind, backupUrl: douyin?.backupUrl } : undefined);
     phase = 'metadata';
     const metadata = await parseFile(partial, { duration: true, skipCovers: true });
     controller.signal.throwIfAborted();
@@ -69,12 +74,15 @@ export async function ingestOne(pool: Pool): Promise<boolean> {
     const mimeType = importedMime(metadata.format);
     if (!mimeType || !Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 4 * 3600000) throw new AppError(400, 'MEDIA_UNSUPPORTED', '暂支持可识别时长的 MP3、M4A、AAC、WAV，单集最长 4 小时。');
     if (video && Math.abs(durationMs - video.durationMs) > 2500) throw new AppError(400, 'BILIBILI_DURATION_MISMATCH', 'B 站音轨时长与所选分 P 不一致，未保存该内容。');
+    if (douyin && (mimeType !== 'audio/mp4' || downloaded.byteSize !== douyin.byteSize || Math.abs(durationMs - douyin.durationMs) > 2500)) {
+      throw new AppError(400, 'DOUYIN_AUDIO_MISMATCH', '抖音音轨格式、大小或时长与作品不一致，未保存该内容。');
+    }
     phase = 'storage';
     await rename(partial, path);
     phase = 'publish';
     publicationUncertain = true;
     committed = await completeImport(pool, item, { storageKey, byteSize: downloaded.byteSize, durationMs, mimeType, sha256: downloaded.sha256,
-      ...(video ? { source: { kind: 'bilibili' as const, url: parseBilibiliUrl(item.sourceUrl).url, title: video.title, bvid: video.bvid, cid: video.cid, page: video.page } } : {}) });
+      source });
     publicationUncertain = false;
     console.info(JSON.stringify({ event: committed ? 'ingestion_ready' : 'ingestion_superseded', jobId: item.id,
       elapsedMs: Date.now() - started, receivedBytes, expectedBytes, connections, durationMs }));

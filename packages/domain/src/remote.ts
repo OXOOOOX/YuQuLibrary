@@ -30,13 +30,14 @@ export async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promi
     work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
 }
-async function publicDns(host: string, signal: AbortSignal): Promise<{ address: string; family: number }[]> {
+async function publicDns(host: string, signal: AbortSignal, provider: '1' | 'alidns'): Promise<{ address: string; family: number }[]> {
   // Explicit opt-in for development networks that replace DNS with proxy fake-IP ranges.
   // The resolver is fixed, TLS authenticated, bounded, and cannot be supplied by an importing user.
-  const url = new URL('https://dns.google/resolve');
+  const url = new URL(provider === 'alidns' ? 'https://dns.alidns.com/resolve' : 'https://dns.google/resolve');
+  const resolver = provider === 'alidns' ? '223.5.5.5' : '8.8.8.8';
   url.searchParams.set('name', host); url.searchParams.set('type', 'A'); url.searchParams.set('edns_client_subnet', '0.0.0.0/0');
   const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-    const req = https.get(url, { signal, agent: false, family: 4, lookup: (_host, _opts, done) => done(null, '8.8.8.8', 4) }, resolve);
+    const req = https.get(url, { signal, agent: false, family: 4, lookup: (_host, _opts, done) => done(null, resolver, 4) }, resolve);
     req.once('error', reject);
   });
   try {
@@ -49,7 +50,7 @@ async function publicDns(host: string, signal: AbortSignal): Promise<{ address: 
   } finally { response.destroy(); }
 }
 export type RemoteResponse = http.IncomingMessage & { sourceUrl: string };
-export interface RemoteOptions { range?: { start: number; etag: string }; site?: 'bilibili'; redirect?: 'manual' }
+export interface RemoteOptions { range?: { start: number; etag: string }; site?: 'bilibili' | 'douyin'; redirect?: 'manual' }
 
 export function bilibiliHeaders(url: URL, site?: 'bilibili'): Record<string, string> {
   if (site === undefined) return {};
@@ -58,6 +59,43 @@ export function bilibiliHeaders(url: URL, site?: 'bilibili'): Record<string, str
     ['bilivideo.com', 'bilivideo.cn'].some(domain => host === domain || host.endsWith(`.${domain}`));
   if (site !== 'bilibili' || url.protocol !== 'https:' || !allowed) throw fail('B 站音轨跳转到不支持的来源。');
   return { Referer: 'https://www.bilibili.com/' };
+}
+
+export function douyinAudioUrl(value: string): string {
+  const url = sourceUrl(value);
+  if (url.protocol !== 'https:' || !url.hostname.endsWith('.douyinvod.com')) throw fail('抖音音轨跳转到不支持的来源。');
+  return url.href;
+}
+
+export async function readRemoteJson(response: RemoteResponse, signal: AbortSignal, responseError: () => AppError): Promise<unknown> {
+  const limit = 2 * 1024 * 1024;
+  const abort = () => response.destroy(signal.reason instanceof Error ? signal.reason : new Error('Request aborted'));
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    const length = response.headers['content-length'];
+    if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > limit)) throw responseError();
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of response) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buffer.length;
+      if (bytes > limit) throw responseError();
+      chunks.push(buffer);
+    }
+    signal.throwIfAborted();
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw responseError(); }
+  } finally { signal.removeEventListener('abort', abort); response.destroy(); }
+}
+
+export async function openDouyinPlayer(itemId: string, action: 'permission' | 'detail', signal: AbortSignal): Promise<RemoteResponse> {
+  if (!/^[1-9]\d{15,19}$/.test(itemId)) throw fail('抖音作品编号无效。');
+  const url = action === 'permission' ? 'https://open.douyin.com/api/douyin/v1/open/auth/embed_video/' :
+    `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${itemId}&aid=6383`;
+  const response = await openChecked(url, signal, { redirect: 'manual' }, 0,
+    { body: action === 'permission' ? JSON.stringify({ item_id: itemId }) : undefined });
+  if (response.statusCode !== 200) { response.destroy(); throw fail('抖音播放器没有返回可用的作品信息。'); }
+  return response;
 }
 
 export function decodeXml(value: string): string {
@@ -78,11 +116,13 @@ export async function openRemote(value: string, signal: AbortSignal, options: Re
   return openChecked(value, signal, options, 0);
 }
 
-async function openChecked(value: string, signal: AbortSignal, options: RemoteOptions, redirects: number): Promise<RemoteResponse> {
+async function openChecked(value: string, signal: AbortSignal, options: RemoteOptions, redirects: number,
+    player?: { body?: string }): Promise<RemoteResponse> {
   signal.throwIfAborted();
   if (redirects > 5) throw fail('链接跳转次数过多。');
   const url = sourceUrl(value), host = url.hostname.replace(/^\[|\]$/g, '');
-  const siteHeaders = bilibiliHeaders(url, options.site);
+  if (options.site === 'douyin') douyinAudioUrl(url.href);
+  const siteHeaders = options.site === 'douyin' ? {} : bilibiliHeaders(url, options.site);
   const connection = new AbortController();
   let received: http.IncomingMessage | undefined;
   const abort = () => { connection.abort(signal.reason); received?.destroy(signal.reason instanceof Error ? signal.reason : undefined); };
@@ -91,32 +131,39 @@ async function openChecked(value: string, signal: AbortSignal, options: RemoteOp
   const cleanup = () => { clearTimeout(headerTimer); signal.removeEventListener('abort', abort); };
   let response: http.IncomingMessage;
   try {
+    const provider = process.env.YUQU_PUBLIC_DNS;
     const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await abortable(
-      process.env.YUQU_PUBLIC_DNS === '1' ? publicDns(host, connection.signal) : lookup(host, { all: true }), connection.signal);
+      provider === '1' || provider === 'alidns' ? publicDns(host, connection.signal, provider) : lookup(host, { all: true }), connection.signal);
     connection.signal.throwIfAborted();
     if (!addresses.length || addresses.some(entry => !publicAddress(entry.address))) throw fail('链接指向不可导入的网络地址。');
     const selected = addresses.find(entry => entry.family === 4) ?? addresses[0];
     response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-      const request = (url.protocol === 'https:' ? https : http).get(url, {
+      const requestOptions: https.RequestOptions = {
         signal: connection.signal, agent: false, family: selected.family,
         lookup: (_host, _options, done) => done(null, selected.address, selected.family),
         headers: { 'User-Agent': 'YuQuLibrary/0.1', 'Accept-Encoding': 'identity', Accept: '*/*',
           ...siteHeaders,
+          ...(player ? { Origin: 'https://open.douyin.com', Referer: 'https://open.douyin.com/' } : {}),
+          ...(player?.body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(player.body) } : {}),
           ...(options.range ? { Range: `bytes=${options.range.start}-`, 'If-Range': options.range.etag } : {}) }
-      }, incoming => {
+      };
+      const receive = (incoming: http.IncomingMessage) => {
         received = incoming;
         clearTimeout(headerTimer);
         incoming.once('close', cleanup);
         // The consumer attaches after this callback; retain any intervening error on the stream.
         incoming.on('error', () => {});
         resolve(incoming);
-      });
+      };
+      const request = player?.body ? https.request(url, { ...requestOptions, method: 'POST' }, receive) :
+        (url.protocol === 'https:' ? https : http).get(url, requestOptions, receive);
       request.setTimeout(15000, () => {
         const error = new AppError(400, 'REMOTE_IDLE_TIMEOUT', '来源传输中断，请稍后重试。');
         received?.destroy(error);
         request.destroy(error);
       });
       request.once('error', error => reject(connection.signal.aborted ? connection.signal.reason : error));
+      if (player?.body) request.end(player.body);
     });
   } catch (error) { cleanup(); throw error; }
   if ([301, 302, 303, 307, 308].includes(response.statusCode ?? 0)) {

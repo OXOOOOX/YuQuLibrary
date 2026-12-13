@@ -1,7 +1,6 @@
 import { AppError } from './errors.ts';
-import { openRemote, sourceUrl, type RemoteResponse, type RemoteOptions } from './remote.ts';
+import { openRemote, readRemoteJson, sourceUrl, type RemoteResponse, type RemoteOptions } from './remote.ts';
 
-const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 const MAX_DURATION_MS = 4 * 60 * 60 * 1000;
 const MAX_PAGES = 100;
@@ -234,23 +233,7 @@ export function createBilibiliProvider(options: { openTransport?: Transport } = 
     signal.throwIfAborted();
     const url = `https://api.bilibili.com${path}?${new URLSearchParams(query)}`;
     const response = await transport(url, signal);
-    const abort = () => response.destroy(signal.reason instanceof Error ? signal.reason : new Error('Request aborted'));
-    signal.addEventListener('abort', abort, { once: true });
-    try {
-      signal.throwIfAborted();
-      const length = response.headers['content-length'];
-      if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > MAX_JSON_BYTES)) throw responseError();
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      for await (const chunk of response) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        bytes += buffer.length;
-        if (bytes > MAX_JSON_BYTES) throw responseError();
-        chunks.push(buffer);
-      }
-      signal.throwIfAborted();
-      try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw responseError(); }
-    } finally { signal.removeEventListener('abort', abort); response.destroy(); }
+    return readRemoteJson(response, signal, responseError);
   }
   async function view(source: BilibiliSource, signal: AbortSignal): Promise<Video> {
     return parseVideo(await requestJson('/x/web-interface/view', { bvid: source.bvid }, signal), source.bvid);

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import https from 'node:https';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { openRemote } from '../packages/domain/src/remote.ts';
+import { openDouyinPlayer, openRemote } from '../packages/domain/src/remote.ts';
+import { previewImportSource } from '../packages/domain/src/library.ts';
 import dns from 'node:dns/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { createBilibiliProvider } from '../packages/domain/src/bilibili.ts';
@@ -75,6 +76,55 @@ test('manual short-link hops reject mixed public/private DNS and recheck each ne
   await assert.rejects(openRemote('https://b23.tv/third',signal(),{redirect:'manual'}),/网络地址/);
   assert.equal(calls.length,1);
 });
+test('Douyin preview sends only the work ID to the player and never exposes signed track URLs', async t => {
+  const itemId = '7718628635150997658';
+  const detail = { aweme_id: itemId, aweme_type: 0, pc_need_login: false, item_title: '标题', author: { nickname: '作者' },
+    status: { is_delete: false, is_prohibited: false, private_status: 0, allow_share: true },
+    video: { duration: 609934, bit_rate_audio: [{ audio_meta: { format: 'dash', media_type: 'audio', bitrate: 64000,
+      size: 4782404, url_list: { main_url: 'https://v11.douyinvod.com/track?secret=1' } } }] } };
+  const calls = transport(t, [
+    { status: 302, headers: { location: `https://www.iesdouyin.com/share/video/${itemId}/?token=private` } },
+    { body: '{"auth_result":true}' }, { body: JSON.stringify({ status_code: 0, aweme_detail: detail }) },
+    { status: 302, headers: { location: 'https://other.example/redirect' } },
+    { status: 302, headers: { location: 'https://v11.douyinvod.com.example/redirect' } }
+  ]);
+  t.mock.method(https, 'request', (url, options, receive) => {
+    const request = https.get(url, options, receive);
+    request.end = body => { request.body = body; };
+    return request;
+  });
+  t.mock.method(dns, 'lookup', async () => [{ address: '8.8.8.8', family: 4 }]);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.deepEqual(await previewImportSource('分享 https://v.douyin.com/abc/', signal()), {
+    kind: 'douyin', title: '抖音 · 作者 · 10:10', episodes: [{ title: '标题', url: `https://www.douyin.com/video/${itemId}` }]
+  });
+  assert.equal(calls[1].url.href, 'https://open.douyin.com/api/douyin/v1/open/auth/embed_video/');
+  assert.equal(calls[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[1].request.body), { item_id: itemId });
+  assert.equal(calls[2].url.href, `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${itemId}&aid=6383`);
+  assert.equal(calls[2].options.headers.Origin, 'https://open.douyin.com');
+  await assert.rejects(openDouyinPlayer(itemId, 'detail', signal()));
+  await assert.rejects(openRemote('https://v11.douyinvod.com/track', signal(), { site: 'douyin' }));
+  assert.equal(calls.length, 5);
+  for (const call of [calls[0], calls[4]]) assert.equal(call.options.headers.Referer, undefined);
+  assert.ok(calls.every(call => call.response.destroyed && !call.options.headers.Cookie));
+});
+
+test('opt-in AliDNS pins the resolver and rejects mixed fake-IP answers on a Douyin CDN redirect', async t => {
+  const original = process.env.YUQU_PUBLIC_DNS;
+  process.env.YUQU_PUBLIC_DNS = 'alidns';
+  t.after(() => { if (original === undefined) delete process.env.YUQU_PUBLIC_DNS; else process.env.YUQU_PUBLIC_DNS = original; });
+  const dnsReply = (...answers) => ({ body: JSON.stringify({ Status: 0, Answer: answers.map(data => ({ type: 1, data })) }) });
+  const calls = transport(t, [dnsReply('1.1.1.1'), { status: 302, headers: { location: 'https://v26.douyinvod.com/file' } },
+    dnsReply('8.8.8.8', '198.18.0.1')]);
+  await assert.rejects(openRemote('https://v11.douyinvod.com/file', signal(), { site: 'douyin' }), /网络地址/);
+  assert.deepEqual(calls.map(call => call.url.hostname), ['dns.alidns.com', 'v11.douyinvod.com', 'dns.alidns.com']);
+  const pinned = [];
+  for (const call of calls) call.options.lookup('unused', {}, (_error, address) => pinned.push(address));
+  assert.deepEqual(pinned, ['223.5.5.5', '1.1.1.1', '223.5.5.5']);
+});
+
 test('HTTP status and encoding failures remain explicit and cannot enter a downloader', async t => {
   const calls = transport(t, [{ status: 403 }, { status: 200, headers: { 'content-encoding': 'gzip' } }]);
   await assert.rejects(openRemote('https://8.8.8.8/a', signal()), error => error.code === 'REMOTE_HTTP_STATUS' && error.message.includes('403'));

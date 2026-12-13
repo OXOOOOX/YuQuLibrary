@@ -74,6 +74,21 @@ function memoryFile({ short = Infinity, failAt = Infinity, closeFailure = false 
   };
 }
 
+test('Douyin can switch CDN before the first response, never after a partial transfer or a safety rejection', async () => {
+  const primary = 'https://v26-web.douyinvod.com/a', backupUrl = 'https://v11-weba.douyinvod.com/a';
+  const options = { site: 'douyin', backupUrl }, signal = new AbortController().signal;
+  const transportPlan = transport([error('REMOTE_HTTP_STATUS'), first(undefined, { url: backupUrl }), remaining(8, { url: backupUrl })]);
+  const result = await createMediaDownloader({ ...transportPlan, ...memoryFile() })(primary, 'part', signal, undefined, options);
+  assert.equal(result.sha256, hash(body));
+  assert.deepEqual(transportPlan.calls.map(call => call.url), [primary, backupUrl, backupUrl]);
+  assert.deepEqual(transportPlan.calls[2].options, { site: 'douyin', range: { start: 8, etag } });
+  for (const failed of [error('IMPORT_SOURCE_INVALID'), first(undefined, { headers: {} })]) {
+    const plan = transport([failed]);
+    await assert.rejects(createMediaDownloader({ ...plan, ...memoryFile() })(primary, 'part', signal, undefined, options));
+    assert.equal(plan.calls.length, 1);
+  }
+});
+
 test('full response and safe resume write exact bytes, digest and final URL', async () => withFile(async path => {
   const t = transport([first(), remaining()]), signal = new AbortController().signal, progress = [];
   const result = await createMediaDownloader(t)(source, path, signal, value => progress.push(value));

@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 export const INFERENCE_DIAGNOSTIC_CODES = Object.freeze([
   'MODEL_MANIFEST_INVALID',
   'MODEL_CHECKSUM_MISMATCH',
+  'CONTEXT_TITLE_INVALID',
   'ALIGNMENT_INVALID',
   'TEXT_ALIGNMENT_MISMATCH',
   'CUDA_UNAVAILABLE',

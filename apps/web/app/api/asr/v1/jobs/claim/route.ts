@@ -6,7 +6,8 @@ export const runtime = 'nodejs';
 export function POST(request: Request) {
   return api(async () => {
     asrWorker(request);
-    const task = await claimTranscript(database());
+    const task = await claimTranscript(database(), request.headers.get('x-yuqu-asr-context') === 'title-v1',
+      request.headers.get('x-yuqu-asr-bilibili') === 'visual-v1');
     return task ? json({ job: remoteTranscriptTask(task) }) : new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
   });
 }

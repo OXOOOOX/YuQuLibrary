@@ -1,6 +1,6 @@
 import { AppError } from './errors.ts';
 import { douyinAudioUrl, openDouyinPlayer, openRemote, readRemoteJson, sourceUrl } from './remote.ts';
-import { MAX_IMPORT_BYTES } from './storage-limits.ts';
+import { MAX_IMPORT_BYTES, MAX_DURATION_MS } from './media-limits.ts';
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): RecordValue | undefined =>
@@ -62,7 +62,7 @@ function selectTrack(video: RecordValue) {
     return audioUrl ? [{ audioUrl, backupUrl, bitrate: meta.bitrate, byteSize: meta.size }] : [];
   });
   const selected = candidates.sort((first, second) => second.bitrate - first.bitrate)[0];
-  if (!selected) throw new AppError(400, 'DOUYIN_AUDIO_UNAVAILABLE', '该抖音作品没有可用的独立音轨，或音轨超过 100 MB。');
+  if (!selected) throw new AppError(400, 'DOUYIN_AUDIO_UNAVAILABLE', '该抖音作品没有可用的独立音轨，或音轨超过 1 GiB。');
   return selected;
 }
 
@@ -83,7 +83,7 @@ export async function resolveDouyinAudio(value: string, signal: AbortSignal, ope
         status.is_prohibited !== false || status.part_see || status.in_reviewing || status.allow_share !== true) throw restricted();
     const durationMs = video.duration;
     if (!positive(durationMs) || (item.duration !== undefined && item.duration !== durationMs)) throw unavailable();
-    if (durationMs > 4 * 3600000) throw new AppError(400, 'IMPORT_DURATION_EXCEEDED', '单集内容暂不能超过 4 小时。');
+    if (durationMs > MAX_DURATION_MS) throw new AppError(400, 'IMPORT_DURATION_EXCEEDED', '单集内容暂不能超过 12 小时。');
     const title = [item.item_title, item.desc].find((text): text is string => typeof text === 'string' && !!text.trim());
     const author = object(item.author)?.nickname;
     if (!title) throw unavailable();

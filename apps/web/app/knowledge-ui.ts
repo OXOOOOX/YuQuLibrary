@@ -1,6 +1,11 @@
 import type { ChatAnchor } from '@yuqu/contracts';
 
-export const time = (ms: number) => `${Math.floor(Math.max(0, ms) / 60000)}:${Math.floor(Math.max(0, ms) / 1000 % 60).toString().padStart(2, '0')}`;
+export function time(ms: number): string {
+  const seconds = Math.floor(Math.max(0, ms) / 1000);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const prefix = seconds >= 3600 ? `${Math.floor(seconds / 3600)}:${String(minutes).padStart(2, '0')}` : String(minutes);
+  return `${prefix}:${String(seconds % 60).padStart(2, '0')}`;
+}
 export interface QuestionSelection { anchor: ChatAnchor; label: string; nonce: number; question?: string }
 export interface SourceLocation { mediaVersionId: string; title?: string; positionMs: number; nonce: number; audioAvailable?: boolean }
 export class KnowledgeRequestError extends Error {

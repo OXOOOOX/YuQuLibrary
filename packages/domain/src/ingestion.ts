@@ -1,3 +1,4 @@
+import { MAX_DURATION_MS, DOWNLOAD_DEADLINE_MS } from './media-limits.ts';
 import { mkdir, rename, unlink } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { parseFile } from 'music-metadata';
@@ -6,6 +7,7 @@ import { downloadMedia } from './download.ts';
 import { claimImport, renewImport, completeImport, failImport } from './library.ts';
 import { AppError } from './errors.ts';
 import { isBilibiliUrl, resolveBilibiliAudio, parseBilibiliUrl } from './bilibili.ts';
+import { readBilibiliSubtitles } from './bilibili-subtitles.ts';
 import { isDouyinUrl, resolveDouyinAudio } from './douyin.ts';
 
 export function storageDirectory(): string {
@@ -43,7 +45,7 @@ export async function ingestOne(pool: Pool): Promise<boolean> {
   const started = Date.now();
   let phase = 'storage', receivedBytes = 0, expectedBytes: number | null = null, connections = 0;
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(
-    new AppError(408, 'DOWNLOAD_DEADLINE', '音频下载超过 5 分钟，请稍后重试。')), 300000);
+    new AppError(408, 'DOWNLOAD_DEADLINE', '音频下载超过 30 分钟，请稍后重试。')), DOWNLOAD_DEADLINE_MS);
   let renewing = false, committed = false, publicationUncertain = false;
   const heartbeat = setInterval(() => {
     if (renewing) return; renewing = true;
@@ -72,17 +74,20 @@ export async function ingestOne(pool: Pool): Promise<boolean> {
     controller.signal.throwIfAborted();
     const durationMs = Math.round((metadata.format.duration ?? 0) * 1000);
     const mimeType = importedMime(metadata.format);
-    if (!mimeType || !Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 4 * 3600000) throw new AppError(400, 'MEDIA_UNSUPPORTED', '暂支持可识别时长的 MP3、M4A、AAC、WAV，单集最长 4 小时。');
+    if (!mimeType || !Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > MAX_DURATION_MS) throw new AppError(400, 'MEDIA_UNSUPPORTED', '暂支持可识别时长的 MP3、M4A、AAC、WAV，单集最长 12 小时。');
     if (video && Math.abs(durationMs - video.durationMs) > 2500) throw new AppError(400, 'BILIBILI_DURATION_MISMATCH', 'B 站音轨时长与所选分 P 不一致，未保存该内容。');
     if (douyin && (mimeType !== 'audio/mp4' || downloaded.byteSize !== douyin.byteSize || Math.abs(durationMs - douyin.durationMs) > 2500)) {
       throw new AppError(400, 'DOUYIN_AUDIO_MISMATCH', '抖音音轨格式、大小或时长与作品不一致，未保存该内容。');
     }
+    phase = 'subtitles';
+    const subtitles = video ? await readBilibiliSubtitles({ bvid: video.bvid, cid: video.cid, page: video.page, durationMs }, controller.signal) : null;
+    controller.signal.throwIfAborted();
     phase = 'storage';
     await rename(partial, path);
     phase = 'publish';
     publicationUncertain = true;
     committed = await completeImport(pool, item, { storageKey, byteSize: downloaded.byteSize, durationMs, mimeType, sha256: downloaded.sha256,
-      source });
+      subtitles, source });
     publicationUncertain = false;
     console.info(JSON.stringify({ event: committed ? 'ingestion_ready' : 'ingestion_superseded', jobId: item.id,
       elapsedMs: Date.now() - started, receivedBytes, expectedBytes, connections, durationMs }));

@@ -37,10 +37,10 @@ try {
       await wait(5000); continue;
     }
     const task = { ...job, storageKey: `${job.id}.media` };
-    update({ phase: 'working', jobId: job.id, completedMs: job.completedMs, durationMs: job.durationMs, lastErrorCode: null });
-    const operations = { ...client, diagnostic: diagnostic => update({ lastErrorCode: diagnostic.code }), save: async (item, chunk) => {
+    update({ phase: 'working', jobId: job.id, completedMs: job.completedMs, durationMs: job.durationMs, lastErrorCode: null, splitCount: 0 });
+    const operations = { ...client, diagnostic: diagnostic => update({ lastErrorCode: diagnostic.code }), save: async (item, { splitCount = 0, ...chunk }) => {
       const saved = await client.save(item, chunk);
-      if (saved) update({ completedMs: chunk.endMs });
+      if (saved) update({ completedMs: chunk.endMs, splitCount });
       return saved;
     } };
     const completed = await processClaimedTask(task, settings, controller.signal, operations, async (item, paths, signal, onChunk) => {

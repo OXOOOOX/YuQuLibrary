@@ -1,3 +1,4 @@
+import { PARTIAL_CLEANUP_DELAY_SECONDS } from './media-limits.ts';
 import type { Pool } from 'pg';
 import type { AccountSession } from '@yuqu/contracts';
 import { requireSession } from './auth.ts';
@@ -56,7 +57,7 @@ export async function removeImport(pool: Pool, profile: AccountSession, importId
     if (!item) throw new AppError(404, 'IMPORT_NOT_FOUND', '导入任务不存在或已删除。');
     if (item.status === 'downloading') throw new AppError(409, 'IMPORT_DOWNLOADING', '正在下载，请等待任务完成或失败后再删除。');
     if (item.media_version_id || item.status === 'ready') throw new AppError(409, 'IMPORT_HAS_MEDIA', '音频已就绪，请在资料列表选择清理音频或删除整期资料。');
-    if (item.lease_id) await enqueueCleanup(db, profile.user.id, `${item.id}-${item.lease_id}.media`, MAX_IMPORT_BYTES, true, 360);
+    if (item.lease_id) await enqueueCleanup(db, profile.user.id, `${item.id}-${item.lease_id}.media`, MAX_IMPORT_BYTES, true, PARTIAL_CLEANUP_DELAY_SECONDS);
     await db.query('DELETE FROM yuqu.import_jobs WHERE id=$1', [importId]);
     await db.query("UPDATE yuqu.import_jobs SET available_at=now() WHERE user_id=$1 AND status='queued' AND available_at>now()", [profile.user.id]);
     return { removed: true };

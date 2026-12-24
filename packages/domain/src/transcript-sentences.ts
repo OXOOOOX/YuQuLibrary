@@ -1,6 +1,8 @@
+import { TRANSCRIPT_CHUNK_MS, MAX_TRANSCRIPT_CHUNKS } from './transcript-context.ts';
 import type { TranscriptSegment } from '@yuqu/contracts';
 
-export type StoredSegment = Omit<TranscriptSegment, 'id'> & { continuesPrevious?: boolean; joinWithSpace?: boolean };
+export type StoredSegment = Omit<TranscriptSegment, 'id'> & { continuesPrevious?: boolean; joinWithSpace?: boolean;
+  visualEdits?: { from: string; to: string; atMs: number }[] };
 export interface SentenceChunk { chunk_index: number; segments: StoredSegment[] }
 export interface Sentence extends TranscriptSegment { ownerChunk: number }
 function endsSentence(text: string, following: string, joinWithSpace?: boolean): boolean {
@@ -42,7 +44,7 @@ export function sentencePage(jobId: string, chunks: SentenceChunk[], cursor: num
   const sentences = projectSentences(jobId, chunks);
   if (atMs !== undefined) {
     const match = sentences.find(sentence => sentence.startMs <= atMs && sentence.endMs > atMs);
-    cursor = match ? match.ownerChunk - 1 : Math.max(-1, Math.min(478, Math.floor(atMs / 30000) - 1));
+    cursor = match ? match.ownerChunk - 1 : Math.max(-1, Math.min(MAX_TRANSCRIPT_CHUNKS - 2, Math.floor(atMs / TRANSCRIPT_CHUNK_MS) - 1));
   }
   const candidates = chunks.filter(chunk => chunk.chunk_index > cursor);
   const selected = candidates.slice(0, 5);

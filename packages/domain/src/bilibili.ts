@@ -1,8 +1,7 @@
+import { MAX_IMPORT_BYTES, MAX_DURATION_MS, MAX_REVIEW_VIDEO_BYTES } from './media-limits.ts';
 import { AppError } from './errors.ts';
 import { openRemote, readRemoteJson, sourceUrl, type RemoteResponse, type RemoteOptions } from './remote.ts';
 
-const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
-const MAX_DURATION_MS = 4 * 60 * 60 * 1000;
 const MAX_PAGES = 100;
 const fail = (code: string, message: string) => new AppError(400, code, message);
 type JsonObject = Record<string, unknown>;
@@ -137,11 +136,11 @@ function pageTitle(video: Video, page: Page): string {
 function selectPage(video: Video, source: BilibiliSource): Page {
   const page = video.pages.find(item => item.page === source.page);
   if (!page) throw fail('BILIBILI_PAGE_UNAVAILABLE', '该分 P 不存在，当前最多支持前 100 个分 P。');
-  if (page.durationMs > MAX_DURATION_MS) throw fail('IMPORT_DURATION_EXCEEDED', '单集内容暂不能超过 4 小时。');
+  if (page.durationMs > MAX_DURATION_MS) throw fail('IMPORT_DURATION_EXCEEDED', '单集内容暂不能超过 12 小时。');
   return page;
 }
 
-function parseAudio(value: unknown, video: Video, page: Page): BilibiliAudio {
+function publicPlayback(value: unknown, page: Page) {
   const envelope = object(value);
   if (!envelope || envelope.code !== 0) {
     if (envelope && [-101, -403, -10403].includes(Number(envelope.code))) throw restricted();
@@ -157,7 +156,11 @@ function parseAudio(value: unknown, video: Video, page: Page): BilibiliAudio {
   const durationMs = data.timelength;
   // Metadata rounds to seconds. A materially shorter stream must never be stored as a full episode.
   if (Math.abs(durationMs - page.durationMs) > Math.max(2500, page.durationMs * 0.01)) throw restricted();
-  const dash = object(data.dash);
+  return { durationMs, dash: object(data.dash) };
+}
+
+function parseAudio(value: unknown, video: Video, page: Page): BilibiliAudio {
+  const { durationMs, dash } = publicPlayback(value, page);
   const tracks = (Array.isArray(dash?.audio) ? dash.audio : []).map(object).filter((track): track is JsonObject =>
     track !== undefined && String(track.mimeType ?? track.mime_type).toLowerCase() === 'audio/mp4' &&
     typeof track.codecs === 'string' && /^mp4a(?:\.|$)/i.test(track.codecs));
@@ -166,14 +169,14 @@ function parseAudio(value: unknown, video: Video, page: Page): BilibiliAudio {
   const withinLimit = tracks.flatMap(track => {
     const bandwidth = track.bandwidth;
     // Leave a little room for the MP4 container; actual bytes remain bounded by the downloader.
-    if (!positive(bandwidth) || durationMs / 1000 * bandwidth / 8 * 1.05 > MAX_MEDIA_BYTES) return [];
+    if (!positive(bandwidth) || durationMs / 1000 * bandwidth / 8 * 1.05 > MAX_IMPORT_BYTES) return [];
     return [{ track, bandwidth }];
   });
   if (!withinLimit.length) {
     if (tracks.some(track => !positive(track.bandwidth))) {
       throw fail('BILIBILI_AUDIO_BITRATE_UNKNOWN', 'B 站返回的音轨码率信息不完整，无法确认音频大小，请稍后重试。');
     }
-    throw fail('BILIBILI_AUDIO_TOO_LARGE', '该分 P 的所有独立 AAC 音轨预计都超过 100 MiB。');
+    throw fail('BILIBILI_AUDIO_TOO_LARGE', '该分 P 的所有独立 AAC 音轨预计都超过 1 GiB。');
   }
 
   const candidates = withinLimit.flatMap(({ track, bandwidth }) => {
@@ -189,6 +192,10 @@ function parseAudio(value: unknown, video: Video, page: Page): BilibiliAudio {
   const moderate = candidates.filter(item => item.bandwidth <= 160_000).sort((a, b) => b.bandwidth - a.bandwidth);
   const selected = moderate[0] ?? candidates.sort((a, b) => a.bandwidth - b.bandwidth)[0];
   return { audioUrl: selected.url, title: pageTitle(video, page), bvid: video.bvid, cid: page.cid, page: page.page, durationMs };
+}
+
+export async function readBilibiliJson(response: RemoteResponse, signal: AbortSignal): Promise<unknown> {
+  return readRemoteJson(response, signal, responseError);
 }
 
 export function createBilibiliProvider(options: { openTransport?: Transport } = {}) {
@@ -232,11 +239,13 @@ export function createBilibiliProvider(options: { openTransport?: Transport } = 
   async function requestJson(path: string, query: Record<string, string>, signal: AbortSignal): Promise<unknown> {
     signal.throwIfAborted();
     const url = `https://api.bilibili.com${path}?${new URLSearchParams(query)}`;
-    const response = await transport(url, signal);
-    return readRemoteJson(response, signal, responseError);
+    return readBilibiliJson(await transport(url, signal), signal);
   }
   async function view(source: BilibiliSource, signal: AbortSignal): Promise<Video> {
     return parseVideo(await requestJson('/x/web-interface/view', { bvid: source.bvid }, signal), source.bvid);
+  }
+  function playback(bvid: string, cid: number, signal: AbortSignal) {
+    return requestJson('/x/player/playurl', { bvid, cid: String(cid), fnval: '4048', fnver: '0', fourk: '0' }, signal);
   }
   return {
     resolveBilibiliSource,
@@ -247,7 +256,7 @@ export function createBilibiliProvider(options: { openTransport?: Transport } = 
       if (source.explicitPage) selectPage(video, source);
       const episodes = video.pages.filter(page => page.durationMs <= MAX_DURATION_MS)
         .map(page => ({ url: canonical(video.bvid, page.page), title: pageTitle(video, page) }));
-      if (!episodes.length) throw fail('IMPORT_DURATION_EXCEEDED', '单集内容暂不能超过 4 小时。');
+      if (!episodes.length) throw fail('IMPORT_DURATION_EXCEEDED', '单集内容暂不能超过 12 小时。');
       return { title: video.title, episodes };
     },
     async resolveBilibiliAudio(value: string, signal: AbortSignal): Promise<BilibiliAudio> {
@@ -255,10 +264,31 @@ export function createBilibiliProvider(options: { openTransport?: Transport } = 
       const source = await resolveBilibiliSource(value, bounded);
       const video = await view(source, bounded);
       const page = selectPage(video, source);
-      const audio = await requestJson('/x/player/playurl', {
-        bvid: source.bvid, cid: String(page.cid), fnval: '4048', fnver: '0', fourk: '0'
-      }, bounded);
+      const audio = await playback(source.bvid, page.cid, bounded);
       return parseAudio(audio, video, page);
+    },
+    async resolveBilibiliVideo(expected: Pick<BilibiliAudio, 'bvid' | 'cid' | 'page' | 'durationMs'>, signal: AbortSignal): Promise<string> {
+      const bounded = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
+      if (!/^BV[0-9A-Za-z]{10}$/.test(expected.bvid) || !positive(expected.page) || !positive(expected.cid) ||
+          !positive(expected.durationMs) || expected.durationMs > MAX_DURATION_MS) throw responseError();
+      const source = parseBilibiliUrl(canonical(expected.bvid, expected.page));
+      const page = selectPage(await view(source, bounded), source);
+      if (page.cid !== expected.cid) throw fail('BILIBILI_PAGE_CHANGED', '原视频分 P 已发生变化。');
+      const { dash, durationMs } = publicPlayback(await playback(source.bvid, page.cid, bounded), page);
+      if (Math.abs(durationMs - expected.durationMs) > 2500) throw fail('BILIBILI_DURATION_MISMATCH', '原视频与已保存的音轨时长不一致。');
+      const tracks = (Array.isArray(dash?.video) ? dash.video : []).flatMap(raw => {
+        const track = object(raw);
+        if (!track || (track.mimeType ?? track.mime_type) !== 'video/mp4' || typeof track.codecs !== 'string' ||
+            !/^avc1(?:\.|$)/i.test(track.codecs) || !positive(track.height) || !positive(track.bandwidth)) return [];
+        try { return [{ url: validateBilibiliAudioUrl(track.baseUrl ?? track.base_url), height: track.height, bandwidth: track.bandwidth }]; }
+        catch { return []; }
+      });
+      // The OCR decoder samples at 480p. Prefer the corresponding rendition to limit transfer.
+      const [selected] = tracks.filter(t => durationMs / 1000 * t.bandwidth / 8 * 1.05 <= MAX_REVIEW_VIDEO_BYTES)
+        .sort((a, b) => Math.abs(a.height - 480) - Math.abs(b.height - 480) || a.bandwidth - b.bandwidth);
+      if (!selected && tracks.length) throw fail('BILIBILI_VIDEO_TOO_LARGE', '公开视频轨超过文稿校对的大小上限。');
+      if (!selected) throw fail('BILIBILI_VIDEO_UNAVAILABLE', '暂时没有可供文稿校对的公开视频轨。');
+      return selected.url;
     }
   };
 }
@@ -267,3 +297,4 @@ const provider = createBilibiliProvider();
 export const previewBilibili = provider.previewBilibili;
 export const resolveBilibiliAudio = provider.resolveBilibiliAudio;
 export const resolveBilibiliSource = provider.resolveBilibiliSource;
+export const resolveBilibiliVideo = provider.resolveBilibiliVideo;

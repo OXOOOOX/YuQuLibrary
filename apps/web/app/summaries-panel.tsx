@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { MAX_DURATION_MS } from '@yuqu/domain/media-limits';
 import type { SummaryDocument, SummaryEvidence, SummaryResult, SummariesPage, SummaryTopicOverview, SummaryTopicPage, SummaryTopicPoint } from '@yuqu/contracts';
 import { knowledgeApi, time } from './knowledge-ui';
 
@@ -36,13 +37,13 @@ function statusLabel(status: SummaryStatus): string {
 
 function validateSnapshot(value: unknown): void {
   if (!isRecord(value) || !isSummaryId(value.transcriptJobId) ||
-    !isSafeInteger(value.throughMs) || value.throughMs <= 0 || value.throughMs > 14400000) throw new Error('总结水位响应无效，请重试。');
+    !isSafeInteger(value.throughMs) || value.throughMs <= 0 || value.throughMs > MAX_DURATION_MS) throw new Error('总结水位响应无效，请重试。');
 }
 
 function validateSummaryResult(value: unknown, maxPoints = 6): SummaryResult {
   if (!isRecord(value) || typeof value.id !== 'string' || !value.id || typeof value.title !== 'string' ||
     !value.title || !isSafeInteger(value.startMs) || !isSafeInteger(value.endMs) || value.startMs < 0 ||
-    value.endMs < value.startMs || value.endMs > 14400000 || !Array.isArray(value.points) || value.points.length < 1 || value.points.length > maxPoints) {
+    value.endMs < value.startMs || value.endMs > MAX_DURATION_MS || !Array.isArray(value.points) || value.points.length < 1 || value.points.length > maxPoints) {
     throw new Error('总结内容响应无效，请重试。');
   }
   for (const point of value.points) {

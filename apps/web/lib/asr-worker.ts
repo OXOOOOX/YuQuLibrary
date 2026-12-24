@@ -4,6 +4,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { AppError } from '@yuqu/domain/errors';
+import { MAX_IMPORT_BYTES } from '@yuqu/domain/media-limits';
 import { leasedTranscript } from '@yuqu/domain/transcripts';
 import { database } from './server.ts';
 
@@ -27,7 +28,7 @@ export async function streamAsrMedia(request: Request, id: string): Promise<Resp
   }
   const base = await realpath(directory), path = await realpath(join(base, task.storageKey));
   const info = await stat(path);
-  if (dirname(path) !== base || !info.isFile() || info.size !== task.byteSize || info.size <= 0 || info.size > 100 * 1024 * 1024) {
+  if (dirname(path) !== base || !info.isFile() || info.size !== task.byteSize || info.size <= 0 || info.size > MAX_IMPORT_BYTES) {
     throw new AppError(503, 'MEDIA_UNAVAILABLE', '音频文件暂时不可用。');
   }
   const stream = createReadStream(path);
@@ -40,7 +41,7 @@ export async function streamAsrMedia(request: Request, id: string): Promise<Resp
   }, 15000);
   stream.once('close', () => { clearInterval(timer); request.signal.removeEventListener('abort', stop); });
   if (request.signal.aborted) stop(); else request.signal.addEventListener('abort', stop, { once: true });
-  return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { headers: {
+  return new Response(Readable.toWeb(stream, { strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength } }) as ReadableStream<Uint8Array>, { headers: {
     'Content-Type': 'application/octet-stream', 'Content-Length': String(info.size),
     'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer'
   } });

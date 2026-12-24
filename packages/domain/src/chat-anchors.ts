@@ -1,3 +1,4 @@
+import { MAX_DURATION_MS } from './media-limits.ts';
 import type { ChatAnchor, PositionScope } from '@yuqu/contracts';
 import { integer, invalid, object, uuid } from './validation.ts';
 
@@ -32,7 +33,7 @@ export function chatIntent(input: Record<string, unknown>): ChatIntent {
   } else if (value.kind === 'transcript-selection') {
     const ids = value.segmentIds;
     if (!Array.isArray(ids) || !ids.length || ids.length > 32 || ids.some(id => typeof id !== 'string' || id.length > 100) || new Set(ids).size !== ids.length) throw invalid('请选择最多 32 个连续文稿片段。');
-    anchor = { kind: 'transcript-selection', transcriptJobId: uuid(value.transcriptJobId), throughMs: integer(value.throughMs, 1, 14400000), segmentIds: [...ids] };
+    anchor = { kind: 'transcript-selection', transcriptJobId: uuid(value.transcriptJobId), throughMs: integer(value.throughMs, 1, MAX_DURATION_MS), segmentIds: [...ids] };
   } else if (value.kind === 'citation-selection') {
     const ids = value.citationIds;
     if (!Array.isArray(ids) || !ids.length || ids.length > 32 || ids.some(id => typeof id !== 'string' || !/^S[1-9]\d{0,2}$/.test(id)) || new Set(ids).size !== ids.length) throw invalid('引用选择无效。');

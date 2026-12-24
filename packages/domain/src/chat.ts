@@ -1,3 +1,4 @@
+import { MAX_TRANSCRIPT_CHUNKS } from './transcript-context.ts';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolClient } from 'pg';
@@ -53,11 +54,11 @@ async function contextFor(db: PoolClient, account: AccountSession, media: Row, p
       (scope !== 'all' && position > transcript.completed_ms)) throw new AppError(409, 'TRANSCRIPT_PENDING', '所选范围的文稿尚未转写完成，请稍后再问。');
   const from = scope === 'near' ? Math.max(0, position - 120000) : 0;
   const to = scope === 'all' ? media.duration_ms : position;
-  const semantic = transcript.model_info?.pipeline === 'yuqu-qwen3-episode-v3';
+  const semantic = ['yuqu-qwen3-episode-v3', 'bilibili-subtitle-v1'].includes(transcript.model_info?.pipeline);
   const chunks = semantic
-    ? (await db.query('SELECT chunk_index,segments FROM yuqu.transcript_chunks WHERE job_id=$1 ORDER BY chunk_index LIMIT 481', [transcript.id])).rows
+    ? (await db.query('SELECT chunk_index,segments FROM yuqu.transcript_chunks WHERE job_id=$1 ORDER BY chunk_index LIMIT $2', [transcript.id, MAX_TRANSCRIPT_CHUNKS + 1])).rows
     : (await db.query('SELECT segments FROM yuqu.transcript_chunks WHERE job_id=$1 AND end_ms>=$2 AND start_ms<=$3 ORDER BY chunk_index', [transcript.id, from, to])).rows;
-  if (chunks.length > 480) throw new Error('Transcript chunk limit exceeded');
+  if (chunks.length > MAX_TRANSCRIPT_CHUNKS) throw new Error('Transcript chunk limit exceeded');
   const source = semantic ? projectSentences(transcript.id, chunks) : chunks.flatMap(row => row.segments as Array<{ startMs: number; endMs: number; text: string }>);
   const raw = source.map(({ startMs, endMs, text }) => ({ startMs, endMs, text })).filter(segment =>
     segment.endMs >= from && (scope === 'until' ? segment.endMs <= to : segment.startMs <= to));

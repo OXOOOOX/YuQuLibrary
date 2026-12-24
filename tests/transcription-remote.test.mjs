@@ -56,13 +56,15 @@ test('configuration accepts an exact HTTPS origin or explicit loopback test host
 
 test('task metadata rejects unsafe paths, impossible progress and resource limits', () => {
   for (const value of [null, [], {}, task({ id: '../../outside' }), task({ leaseId: 'bad' }),
-    task({ sha256: 'g'.repeat(64) }), task({ byteSize: 0 }), task({ byteSize: 100 * 1024 * 1024 + 1 }),
-    task({ durationMs: 0 }), task({ durationMs: 14400001 }), task({ completedMs: 1 }),
+    task({ sha256: 'g'.repeat(64) }), task({ byteSize: 0 }), task({ byteSize: 1024 ** 3 + 1 }),
+    task({ durationMs: 0 }), task({ durationMs: 43200001 }), task({ completedMs: 1 }),
     task({ completedMs: 65001 }), task({ completedMs: NaN }), task({ attempts: 0 }),
     task({ attempts: 4 }), task({ model: {} }), task({ model: '' })]) {
     assert.throws(() => validateRemoteTask(value), error => error.code === 'ASR_TASK_INVALID');
   }
   assert.equal(validateRemoteTask(task({ completedMs: 65000 })).completedMs, 65000);
+  const boundary = task({ byteSize: 1024 ** 3, durationMs: 43200000, completedMs: 43170000 });
+  assert.deepEqual(validateRemoteTask(boundary), boundary);
   const clean = validateRemoteTask({ ...task(), id: task().id.toUpperCase(), storageKey: '../private',
     userId: 'another-user', url: 'https://different.example/media' });
   assert.deepEqual(Object.keys(clean).sort(), Object.keys(task()).sort());
@@ -75,6 +77,8 @@ test('health and claims use worker credentials, fixed paths and redirect:error',
   assert.equal(await client.claim(), null);
   assert.deepEqual(await client.claim(), task());
   assert.deepEqual(calls.map(call => new URL(call.url).pathname), ['/api/asr/v1/health', '/api/asr/v1/jobs/claim', '/api/asr/v1/jobs/claim']);
+  assert.equal(calls[1].init.headers['x-yuqu-asr-context'], 'title-v1');
+  assert.equal(calls[1].init.headers['x-yuqu-asr-bilibili'], 'visual-v1');
   for (const call of calls) {
     assert.equal(call.init.headers.Authorization, `Bearer ${token}`);
     assert.equal(call.init.headers['x-yuqu-asr-worker'], 'worker-test');
@@ -84,9 +88,24 @@ test('health and claims use worker credentials, fixed paths and redirect:error',
   }
 });
 
+test('Bilibili review accepts only a validated part identity on new semantic jobs', () => {
+  const bilibili = { bvid: 'BV1Jbxq6uEcP', cid: 43182063679, page: 1 };
+  assert.deepEqual(validateRemoteTask(task({ pipeline: 'semantic-v3', bilibili: { ...bilibili, url: 'private' } })).bilibili, bilibili);
+  for (const changed of [{ bvid: '../x' }, { page: 0 }, { cid: null }, { cid: 1.1 }]) {
+    assert.throws(() => validateRemoteTask(task({ pipeline: 'semantic-v3', bilibili: { ...bilibili, ...changed } })));
+  }
+  assert.throws(() => validateRemoteTask(task({ bilibili })));
+});
+
 test('the server explicitly negotiates v3; older server claims remain legacy', () => {
   assert.equal(validateRemoteTask(task()).pipeline, undefined);
   assert.equal(validateRemoteTask(task({ pipeline: 'semantic-v3' })).pipeline, 'semantic-v3');
+  const contextTitle = '声音里的名字：碇真嗣';
+  assert.equal(validateRemoteTask(task({ pipeline: 'semantic-v3', contextTitle })).contextTitle, contextTitle);
+  assert.throws(() => validateRemoteTask(task({ contextTitle })), { code: 'ASR_TASK_INVALID' });
+  for (const invalid of ['', 42, null, 'a\nb', 'x'.repeat(301), 'https://example.test/audio']) {
+    assert.throws(() => validateRemoteTask(task({ pipeline: 'semantic-v3', contextTitle: invalid })), { code: 'ASR_TASK_INVALID' });
+  }
   assert.throws(() => validateRemoteTask(task({ pipeline: 'arbitrary' })), error => error.code === 'ASR_TASK_INVALID');
 });
 
@@ -174,7 +193,7 @@ test('download refuses announced mismatch, truncated, oversized, encoded or hash
     { response: media(Buffer.concat([content, Buffer.from('extra')])), code: 'ASR_MEDIA_LENGTH' },
     { response: media(Buffer.alloc(content.length)), code: 'ASR_MEDIA_HASH' },
     { response: media(content, { 'content-encoding': 'gzip' }), code: 'ASR_MEDIA_LENGTH' },
-    { response: media(content, { 'content-length': String(100 * 1024 * 1024 + 1) }), code: 'ASR_MEDIA_LENGTH' }
+    { response: media(content, { 'content-length': String(1024 ** 3 + 1) }), code: 'ASR_MEDIA_LENGTH' }
   ];
   for (const item of cases) {
     const target = await directory(t), { client } = clientWith([item.response]);

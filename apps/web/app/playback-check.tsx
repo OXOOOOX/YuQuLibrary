@@ -13,6 +13,7 @@ import { time, type QuestionSelection, type SourceLocation } from './knowledge-u
 
 function formatTime(seconds: number) {
   const safe = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  if (safe >= 3600) return time(safe * 1000);
   return `${Math.floor(safe / 60).toString().padStart(2, '0')}:${(safe % 60).toString().padStart(2, '0')}`;
 }
 

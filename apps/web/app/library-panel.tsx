@@ -133,7 +133,7 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
             onChange={event => { setUrl(event.target.value); setPreview(null); setError(''); setNotice(''); }} /></label>
         {preview?.kind === 'audio' ? <label className="field"><span>标题（可选）</span><input aria-label="音频标题" maxLength={240} value={title} disabled={busy} onChange={event => setTitle(event.target.value)} /></label> : null}
         <button type="submit" className="primary" disabled={busy || !url.trim()}>{busy ? '正在识别…' : '识别并预览'}</button>
-        <p className="muted">抖音和 B 站可直接粘贴整段分享文本、短链接或完整视频链接，B 站也支持 BV 号。仅导入公开视频的独立音轨。另支持 RSS、MP3、M4A、AAC、WAV。每集最多 100 MB、4 小时，下载后自动生成文稿。</p>
+        <p className="muted">抖音和 B 站可直接粘贴整段分享文本、短链接或完整视频链接，B 站也支持 BV 号。仅导入公开视频的独立音轨。另支持 RSS、MP3、M4A、AAC、WAV。每集最多 1 GiB、12 小时，下载后自动生成文稿。</p>
       </form>
       {notice ? <p role="status" className="muted">{notice}</p> : null}
       {error ? <p role="alert" className="error">{error}</p> : null}

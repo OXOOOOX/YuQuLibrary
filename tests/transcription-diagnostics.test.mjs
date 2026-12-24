@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, writeFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { runEpisode } from '../workers/transcription/process.mjs';
+import { reviewedChunk, runEpisode } from '../workers/transcription/process.mjs';
 import { acquireModelLock } from '../workers/transcription/lock.mjs';
 import {
   createInferenceDiagnosticCollector,
@@ -14,6 +15,18 @@ import {
   safeDiagnosticForError,
   safeInferenceFailure,
 } from '../workers/transcription/inference-diagnostics.mjs';
+
+test('publishes screenshot corrections with real times and keeps ASR if a replacement would exceed the sentence limit', () => {
+  const event = { index: 0, startMs: 0, endMs: 30000, language: 'Chinese', words: [],
+    model: { id: 'asr', revision: 'sha256:' + 'a'.repeat(64) },
+    segments: [{ startMs: 1000, endMs: 6000, text: '朗道' }] };
+  const fix = { index: 0, from: '朗道', to: '廊道', atMs: 2000 };
+  const result = { segments: [{ ...event.segments[0], text: '廊道' }], changes: [fix] };
+  const saved = reviewedChunk(event, result, 30000);
+  assert.deepEqual(saved.segments[0], { ...result.segments[0], visualEdits: [{ from: '朗道', to: '廊道', atMs: 2000 }] });
+  assert.equal(saved.words, undefined);
+  assert.deepEqual(reviewedChunk(event, { ...result, segments: [{ ...result.segments[0], text: '廊道' + '字'.repeat(1999) }] }, 30000).segments, event.segments);
+});
 
 test('collects a fixed diagnostic across UTF-8 chunks and CRLF', () => {
   const collector = createInferenceDiagnosticCollector();
@@ -121,13 +134,57 @@ test('runEpisode propagates safe child diagnostics and cleans every launch failu
     await assert.rejects(runEpisode(task, settings, new AbortController().signal, () => assert.fail('no chunk expected'), spawnFailure),
       error => error.message === 'Local inference failed' && error.diagnosticCode === 'TRANSCRIPTION_FAILED' && error.diagnosticType === 'ModuleNotFoundError');
     assert.deepEqual(await readdir(directory), ['audio.bin']);
-    await assert.rejects(runEpisode(task, settings, new AbortController().signal, () => {}, () => { throw new Error('private spawn error'); }),
-      { message: 'Local inference failed' });
+    const title = '声音里的名字：碇真嗣';
+    let readTitle;
+    await assert.rejects(runEpisode({ ...task, pipeline: 'semantic-v3', contextTitle: title }, settings,
+      new AbortController().signal, () => {}, (_file, args, options) => {
+        const index = args.indexOf('--context-title-file');
+        if (index >= 0 && !JSON.stringify([args, options.env]).includes(title)) {
+          readTitle = readFileSync(args[index + 1], 'utf8');
+        }
+        throw new Error('private spawn error');
+      }), { message: 'Local inference failed' });
+    assert.equal(readTitle, title);
     assert.deepEqual(await readdir(directory), ['audio.bin']);
     await assert.rejects(runEpisode(task, { ...settings, YUQU_ASR_PYTHON: join(directory, 'missing-python') },
       new AbortController().signal, () => {}), { message: 'Local inference failed' });
     assert.deepEqual(await readdir(directory), ['audio.bin']);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('first-speech notification does not publish or acknowledge an unsaved chunk', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'yuqu-review-prepare-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const data = Buffer.from('test audio');
+  await writeFile(join(directory, 'audio.bin'), data);
+  const receipt = join(directory, 'saved');
+  const settings = { MEDIA_STORAGE_DIR: directory, YUQU_ASR_PYTHON: process.execPath,
+    YUQU_ASR_MODEL_DIR: directory, YUQU_ASR_ALIGNER_DIR: directory,
+    YUQU_ASR_FFMPEG: process.execPath, YUQU_VISUAL_MODEL_DIR: join(directory, 'missing') };
+  let saves = 0;
+  await runEpisode({ storageKey: 'audio.bin', sha256: createHash('sha256').update(data).digest('hex'),
+    completedMs: 0, durationMs: 30000, bilibili: {} }, settings, AbortSignal.timeout(10000), async chunk => {
+    assert.equal(chunk.index, 0);
+    await writeFile(receipt, 'saved', { flag: 'wx' });
+    saves++;
+  }, (_file, args, options) => {
+    assert.ok(args.includes('--notify-first-speech'));
+    const script = `
+      const lines = require('node:readline').createInterface({ input: process.stdin });
+      const send = event => console.log(JSON.stringify(event));
+      lines.on('line', command => {
+        if (command === 'start') {
+          send({ type: 'firstSpeech' });
+          setTimeout(() => send({ type: 'chunk', index: 0, startMs: 0, endMs: 30000, segments: [] }), 50);
+        } else if (command === 'continue' && require('node:fs').existsSync(process.argv[1])) {
+          send({ type: 'done', durationMs: 30000 });
+          lines.close();
+          process.stdin.destroy();
+        } else process.exit(2);
+      });`;
+    return spawn(process.execPath, ['-e', script, receipt], options);
+  });
+  assert.equal(saves, 1);
 });
 
 test('runEpisode cancellation terminates the owned child and removes its work directory', async () => {

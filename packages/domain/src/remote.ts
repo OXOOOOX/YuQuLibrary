@@ -1,3 +1,4 @@
+import { MAX_IMPORT_BYTES, MAX_REVIEW_VIDEO_BYTES } from './media-limits.ts';
 import { lookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -50,7 +51,13 @@ async function publicDns(host: string, signal: AbortSignal, provider: '1' | 'ali
   } finally { response.destroy(); }
 }
 export type RemoteResponse = http.IncomingMessage & { sourceUrl: string };
-export interface RemoteOptions { range?: { start: number; etag: string }; site?: 'bilibili' | 'douyin'; redirect?: 'manual' }
+export interface RemoteOptions {
+  range?: { start: number; end?: number; etag?: string };
+  readonly bilibiliReviewRanges?: Readonly<{ headerEnd: number; start: number; end: number }>;
+  site?: 'bilibili' | 'douyin';
+  redirect?: 'manual';
+  readonly bilibiliAddressHint?: Readonly<{ hostname: string; address: string }>;
+}
 
 export function bilibiliHeaders(url: URL, site?: 'bilibili'): Record<string, string> {
   if (site === undefined) return {};
@@ -92,7 +99,7 @@ export async function openDouyinPlayer(itemId: string, action: 'permission' | 'd
   if (!/^[1-9]\d{15,19}$/.test(itemId)) throw fail('抖音作品编号无效。');
   const url = action === 'permission' ? 'https://open.douyin.com/api/douyin/v1/open/auth/embed_video/' :
     `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${itemId}&aid=6383`;
-  const response = await openChecked(url, signal, { redirect: 'manual' }, 0,
+  const response = await openChecked(url, signal, { redirect: 'manual' }, 0, undefined,
     { body: action === 'permission' ? JSON.stringify({ item_id: itemId }) : undefined });
   if (response.statusCode !== 200) { response.destroy(); throw fail('抖音播放器没有返回可用的作品信息。'); }
   return response;
@@ -110,14 +117,31 @@ export function decodeXml(value: string): string {
 
 /** Validate all DNS answers, then pin the socket to one approved address. Every redirect repeats this check. */
 export async function openRemote(value: string, signal: AbortSignal, options: RemoteOptions = {}): Promise<RemoteResponse> {
+  let rangeHeader: string | undefined;
+  if (options.bilibiliReviewRanges !== undefined) {
+    const pair = options.bilibiliReviewRanges;
+    if (options.site !== 'bilibili' || options.range !== undefined || !pair) throw fail('视频截图范围无效。');
+    const { headerEnd, start, end } = pair;
+    if (![headerEnd, start, end].every(Number.isSafeInteger) || headerEnd < 0 || headerEnd >= 64 * 1024 ||
+        start <= headerEnd || end < start || end - start >= 4 * 1024 * 1024 || end >= MAX_REVIEW_VIDEO_BYTES) {
+      throw fail('视频截图范围无效。');
+    }
+    rangeHeader = `bytes=0-${headerEnd},${start}-${end}`;
+  }
   if (options.range && (!Number.isSafeInteger(options.range.start) || options.range.start < 0 ||
-      options.range.start > 100 * 1024 * 1024 || options.range.etag.length > 512 ||
-      !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(options.range.etag))) throw fail('音频续传参数无效。');
-  return openChecked(value, signal, options, 0);
+      (options.range.end !== undefined && (!Number.isSafeInteger(options.range.end) || options.range.end < options.range.start ||
+        options.range.end >= MAX_REVIEW_VIDEO_BYTES)) ||
+      options.range.start >= MAX_IMPORT_BYTES ||
+      (options.range.etag === undefined
+        ? options.site !== 'bilibili' || options.range.end === undefined || options.range.end - options.range.start >= 4 * 1024 * 1024
+        : typeof options.range.etag !== 'string' || options.range.etag.length > 512 ||
+          !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(options.range.etag)))) throw fail('音频续传参数无效。');
+  if (options.range) rangeHeader = `bytes=${options.range.start}-${options.range.end ?? ''}`;
+  return openChecked(value, signal, { ...options }, 0, rangeHeader);
 }
 
 async function openChecked(value: string, signal: AbortSignal, options: RemoteOptions, redirects: number,
-    player?: { body?: string }): Promise<RemoteResponse> {
+    rangeHeader?: string, player?: { body?: string }): Promise<RemoteResponse> {
   signal.throwIfAborted();
   if (redirects > 5) throw fail('链接跳转次数过多。');
   const url = sourceUrl(value), host = url.hostname.replace(/^\[|\]$/g, '');
@@ -136,7 +160,9 @@ async function openChecked(value: string, signal: AbortSignal, options: RemoteOp
       provider === '1' || provider === 'alidns' ? publicDns(host, connection.signal, provider) : lookup(host, { all: true }), connection.signal);
     connection.signal.throwIfAborted();
     if (!addresses.length || addresses.some(entry => !publicAddress(entry.address))) throw fail('链接指向不可导入的网络地址。');
-    const selected = addresses.find(entry => entry.family === 4) ?? addresses[0];
+    const hint = options.site === 'bilibili' ? options.bilibiliAddressHint : undefined;
+    const preferred = hint?.hostname === host ? addresses.find(entry => entry.address === hint.address) : undefined;
+    const selected = preferred ?? addresses.find(entry => entry.family === 4) ?? addresses[0];
     response = await new Promise<http.IncomingMessage>((resolve, reject) => {
       const requestOptions: https.RequestOptions = {
         signal: connection.signal, agent: false, family: selected.family,
@@ -145,7 +171,8 @@ async function openChecked(value: string, signal: AbortSignal, options: RemoteOp
           ...siteHeaders,
           ...(player ? { Origin: 'https://open.douyin.com', Referer: 'https://open.douyin.com/' } : {}),
           ...(player?.body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(player.body) } : {}),
-          ...(options.range ? { Range: `bytes=${options.range.start}-`, 'If-Range': options.range.etag } : {}) }
+          ...(rangeHeader ? { Range: rangeHeader } : {}),
+          ...(options.range?.etag ? { 'If-Range': options.range.etag } : {}) }
       };
       const receive = (incoming: http.IncomingMessage) => {
         received = incoming;
@@ -171,9 +198,9 @@ async function openChecked(value: string, signal: AbortSignal, options: RemoteOp
     if (options.redirect === 'manual') return Object.assign(response, { sourceUrl: url.href });
     const location = response.headers.location; response.destroy();
     if (!location) throw fail('来源跳转缺少目标地址。');
-    return openChecked(new URL(location, url).href, signal, options, redirects + 1);
+    return openChecked(new URL(location, url).href, signal, options, redirects + 1, rangeHeader);
   }
-  if (!(options.range ? [200, 206, 416] : [200]).includes(response.statusCode ?? 0)) {
+  if (!(rangeHeader ? [200, 206, 416] : [200]).includes(response.statusCode ?? 0)) {
     response.destroy(); throw new AppError(400, 'REMOTE_HTTP_STATUS', `来源返回 HTTP ${response.statusCode ?? 0}，请确认链接可访问。`);
   }
   if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') {

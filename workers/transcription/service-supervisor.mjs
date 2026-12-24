@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { alive, atomicJson, initializeRuntime, readJson, repositoryRoot, serviceEnvironment, servicePaths } from './service-runtime.mjs';
 import { INFERENCE_DIAGNOSTIC_CODES } from './inference-diagnostics.mjs';
+import { MAX_DURATION_MS } from '../../packages/domain/src/media-limits.ts';
 
 export const SERVICE_PORT=38173;
 export const restartDelay=(failures)=>Math.min(60000,2000*2**Math.min(5,Math.max(0,failures-1)));
@@ -72,7 +73,12 @@ export async function supervise({paths=servicePaths(),port=SERVICE_PORT,workerCo
           lastHeartbeat=Date.now();
           const safe={phase:stopping?'stopping':message.phase,lastWorkerSeenAt:new Date().toISOString()};
           if(message.jobId===null||typeof message.jobId==='string'&&/^[0-9a-f-]{36}$/.test(message.jobId))safe.jobId=message.jobId;
-          for(const key of ['completedMs','durationMs'])if(Number.isSafeInteger(message[key])&&message[key]>=0&&message[key]<=14400000)safe[key]=message[key];
+          for(const key of ['completedMs','durationMs'])if(Number.isSafeInteger(message[key])&&message[key]>=0&&message[key]<=MAX_DURATION_MS)safe[key]=message[key];
+          if (safe.phase === 'working' && safe.jobId && safe.jobId === current.jobId &&
+              safe.completedMs > current.completedMs && Number.isSafeInteger(message.splitCount) &&
+              message.splitCount > 0 && message.splitCount <= 63) {
+            log('transcription_chunk_split', { jobId: safe.jobId, endMs: safe.completedMs, splitCount: message.splitCount });
+          }
           if(message.lastErrorCode===null)safe.lastErrorCode=null;
           else if(errorCodes.has(message.lastErrorCode)){
             safe.lastErrorCode=message.lastErrorCode;

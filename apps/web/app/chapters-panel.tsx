@@ -11,12 +11,14 @@ function statusLabel(status: ChapterDocument['status']): string {
 export interface ChaptersPanelProps {
   mediaVersionId: string;
   audioAvailable: boolean;
+  playbackBusy: boolean;
+  onPlayFrom: (chapter: Chapter) => void;
   contextOpen: boolean;
   onViewChapter: (chapter: Chapter) => void;
   onPlayChapter: (chapter: Chapter) => void;
 }
 
-export function ChaptersPanel({ mediaVersionId, audioAvailable, contextOpen, onViewChapter, onPlayChapter }: ChaptersPanelProps) {
+export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, onPlayFrom, contextOpen, onViewChapter, onPlayChapter }: ChaptersPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [page, setPage] = useState<ChaptersPage | null>(null);
   const [after, setAfter] = useState<number | null>(null);
@@ -118,13 +120,13 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, contextOpen, onV
     returnPosition.current = { id: chapter.id, top }; restorePosition.current = true; onViewChapter(chapter);
   }
   if (!expanded) {
-    return <div className="chapters-collapsed"><button type="button" className="text-button" onClick={() => setExpanded(true)}>章节导航</button><span className="muted">按需整理长节目主题</span></div>;
+    return <div className="chapters-collapsed"><button type="button" className="text-button" onClick={() => setExpanded(true)}>章节导航</button><span className="muted">按章节选择收听起点</span></div>;
   }
   if (contextOpen) return null;
   const chapterDocument = page?.document ?? null;
   const canRetry = chapterDocument?.status === 'failed' || chapterDocument?.status === 'cancelled';
   return <section ref={panel} className="chapters-panel" aria-label="章节导航">
-    <div className="chapters-heading"><div><h2>章节导航</h2><p className="muted">AI 依据已完成文稿整理，章节时间来自原文片段。</p></div><button type="button" className="text-button" onClick={close}>收起</button></div>
+    <div className="chapters-heading"><div><h2>章节导航</h2><p className="muted">AI 按文稿整理章节。选择“从这里听”会继续播放后续章节。</p></div><button type="button" className="text-button" onClick={close}>收起</button></div>
     {error ? <div><p className="error" role="alert">{error}</p><button type="button" disabled={busy} onClick={() => setRevision(value => value + 1)}>重试读取章节</button></div> : null}{notice ? <p className="muted" role="status">{notice}</p> : null}
     {!page ? <p className="muted">正在读取章节状态…</p> : <>
       {chapterDocument ? <div className="chapters-status"><span>{statusLabel(chapterDocument.status)} · {chapterDocument.completedBatches}/{chapterDocument.totalBatches} 批</span>{chapterDocument.status === 'running' || chapterDocument.status === 'queued' ? <span className="muted">已完成部分可以先查看</span> : null}</div> : null}
@@ -132,7 +134,18 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, contextOpen, onV
       {page.canGenerate && !chapterDocument ? <button type="button" disabled={busy || !page.bridgeOnline} onClick={generate}>{page.bridgeOnline ? '生成章节' : '章节服务暂时离线'}</button> : null}
       {canRetry ? <div className="source-actions"><button type="button" disabled={busy || !page.bridgeOnline} onClick={() => { if (chapterDocument) void mutate({ action: 'retry', documentId: chapterDocument.id }); }}>{page.bridgeOnline ? '重试章节整理' : '章节服务暂时离线'}</button>{chapterDocument?.status === 'failed' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (chapterDocument) void mutate({ action: 'cancel', documentId: chapterDocument.id }); }}>停止</button> : null}</div> : null}
       {chapterDocument?.status === 'queued' || chapterDocument?.status === 'running' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (chapterDocument) void mutate({ action: 'cancel', documentId: chapterDocument.id }); }}>停止整理</button> : null}
-      {page.chapters.length ? <ol ref={list} className="chapter-list">{page.chapters.map(chapter => <li key={chapter.id} data-chapter-id={chapter.id} tabIndex={-1} className="chapter-item"><div><strong>{chapter.title}</strong><span className="muted">{time(chapter.startMs)}–{time(chapter.endMs)}</span></div><div className="source-actions"><button type="button" className="text-button" onClick={event => viewChapter(chapter, event.currentTarget.closest('li')!.getBoundingClientRect().top)}>查看文稿</button><button type="button" className="text-button" disabled={!audioAvailable || busy || chapter.endMs <= chapter.startMs} onClick={() => onPlayChapter(chapter)}>{!audioAvailable ? '音频已清理' : chapter.endMs > chapter.startMs ? '播放本章' : '无可播放时长'}</button></div></li>)}</ol> : chapterDocument?.status === 'complete' ? <p className="muted">暂时没有可显示的章节。</p> : null}
+      {page.chapters.length ? <ol ref={list} className="chapter-list">{page.chapters.map(chapter => {
+        const available = audioAvailable && page.audioAvailable;
+        const disabled = !available || busy || playbackBusy || chapter.endMs <= chapter.startMs;
+        return <li key={chapter.id} data-chapter-id={chapter.id} tabIndex={-1} className="chapter-item">
+          <div><strong>{chapter.title}</strong><span className="muted">{time(chapter.startMs)}–{time(chapter.endMs)}</span></div>
+          <div className="source-actions">
+            <button type="button" disabled={disabled} onClick={() => onPlayFrom(chapter)}>从这里听</button>
+            <button type="button" className="text-button" disabled={disabled} onClick={() => onPlayChapter(chapter)}>{!available ? '音频已清理' : chapter.endMs > chapter.startMs ? '只听本章' : '无可播放时长'}</button>
+            <button type="button" className="text-button" onClick={event => viewChapter(chapter, event.currentTarget.closest('li')!.getBoundingClientRect().top)}>查看文稿</button>
+          </div>
+        </li>;
+      })}</ol> : chapterDocument?.status === 'complete' ? <p className="muted">暂时没有可显示的章节。</p> : null}
       {page.document ? <div className="transcript-navigation"><button type="button" disabled={busy || !history.length} onClick={previousPage}>上一页</button><span className="muted">{page.nextAfter ? '还有更多章节' : '已到章节末尾'}</span><button type="button" disabled={busy || page.nextAfter === null} onClick={nextPage}>下一页</button></div> : null}
     </>}
   </section>;

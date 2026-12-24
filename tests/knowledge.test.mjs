@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import { projectTranscriptSnapshot, searchTranscriptSegments } from '../packages/domain/src/knowledge.ts';
 import { normalizeImportUrl, previewImportSource } from '../packages/domain/src/library.ts';
+import { sentencePage } from '../packages/domain/src/transcript-sentences.ts';
 
 const pipeline = 'yuqu-qwen3-episode-v3';
 const chunks = [
@@ -33,6 +34,16 @@ test('search keeps original UTF-16 offsets and treats queries literally', () => 
   assert.deepEqual(hits[0].highlights.map(({ start, end }) => text.slice(start, end)), ['API', 'api']);
   assert.equal(searchTranscriptSegments([segment], 'a.b')[0].highlights.length, 1);
   assert.deepEqual(searchTranscriptSegments([segment], ''), []);
+});
+test('twelve-hour transcript snapshots and navigation include the final core and reject a 1441st core', () => {
+  const rows = Array.from({ length: 1440 }, (_, chunk_index) => ({ chunk_index,
+    start_ms: chunk_index * 30000, end_ms: (chunk_index + 1) * 30000, segments: [] }));
+  rows[1439].segments.push({ text: '完结。', startMs: 43170000, endMs: 43190000 });
+  const snapshot = projectTranscriptSnapshot('job', pipeline, rows, 43200000);
+  assert.equal(snapshot[0].id, 'job:1439:0');
+  assert.deepEqual(sentencePage('job', rows, -1, 43200000).segments, snapshot);
+  rows.push({ chunk_index: 1440, start_ms: 43200000, end_ms: 43200001, segments: [] });
+  assert.throws(() => projectTranscriptSnapshot('job', pipeline, rows, 43200001), { code: 'TRANSCRIPT_SNAPSHOT_INVALID' });
 });
 test('four-hour sentence projection and keyword matching stay within the two-second local processing budget', t => {
   const full = Array.from({ length: 480 }, (_, chunk_index) => ({ chunk_index, start_ms: chunk_index * 30000, end_ms: (chunk_index + 1) * 30000,

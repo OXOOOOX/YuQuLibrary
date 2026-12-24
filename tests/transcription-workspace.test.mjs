@@ -84,6 +84,11 @@ test('normal cleanup also refuses a live child and ownership marker replacement'
     await assert.rejects(workspace.remove(), /cleanup deferred/);
     await assert.rejects(workspace.attachChild(child.pid), /ownership/);
     await killChild(child);
+    const reviewer = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+    try {
+      await workspace.attachChild(reviewer.pid, 'reviewerPid');
+      await assert.rejects(workspace.remove(), /cleanup deferred/);
+    } finally { await killChild(reviewer); }
     const marker = join(workspace.path, WORKSPACE_MARKER);
     const original = await readFile(marker, 'utf8');
     const replaced = JSON.parse(original); replaced.nonce = '00000000-0000-0000-0000-000000000000';

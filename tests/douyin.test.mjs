@@ -60,7 +60,7 @@ test('Douyin chooses the best bounded independent track with its own backup, nev
   assert.equal(result.audioUrl, audio); assert.equal(result.backupUrl, backup);
   assert.equal(result.byteSize, 4782404); assert.equal(result.durationMs, 609934);
   for (const tracks of [[], [track(100, 'http://v11.douyinvod.com/audio')], [track(100, 'https://v11.douyinvod.com.evil.test/a')],
-    [{ audio_meta: { ...track(100, audio).audio_meta, size: 104857601 } }], [{ audio_meta: { ...track(100, audio).audio_meta, media_type: 'video' } }]]) {
+    [{ audio_meta: { ...track(100, audio).audio_meta, size: 1073741825 } }], [{ audio_meta: { ...track(100, audio).audio_meta, media_type: 'video' } }]]) {
     const detail = item(); detail.video.bit_rate_audio = tracks;
     await assert.rejects(resolve(detail), { code: 'DOUYIN_AUDIO_UNAVAILABLE' });
   }

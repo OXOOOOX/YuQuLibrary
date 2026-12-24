@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { open, rename, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
+import { bilibiliReviewSource, transcriptContextTitle } from '../../packages/domain/src/transcript-context.ts';
+import { DOWNLOAD_DEADLINE_MS, MAX_DURATION_MS, MAX_IMPORT_BYTES as MAX_MEDIA_BYTES } from '../../packages/domain/src/media-limits.ts';
 
-const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 const MAX_JSON_BYTES = 64 * 1024;
-const MAX_DURATION_MS = 4 * 60 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export class RemoteTranscriptionError extends Error {
@@ -42,13 +42,18 @@ export function validateRemoteTask(value) {
     (value.completedMs !== value.durationMs && value.completedMs % 30000 !== 0) ||
     !integer(value.attempts, 1, 3) ||
     !(value.model === null || (typeof value.model === 'string' && value.model.length > 0 && value.model.length <= 512)) ||
-    (value.pipeline !== undefined && value.pipeline !== 'semantic-v3')) {
+    (value.pipeline !== undefined && value.pipeline !== 'semantic-v3') ||
+    (value.bilibili !== undefined && (value.pipeline !== 'semantic-v3' || !bilibiliReviewSource(value.bilibili))) ||
+    (value.contextTitle !== undefined && (value.pipeline !== 'semantic-v3' ||
+      typeof value.contextTitle !== 'string' || transcriptContextTitle(value.contextTitle) !== value.contextTitle))) {
     throw failure('ASR_TASK_INVALID');
   }
   // Do not retain an arbitrary URL, path, user identity or other server fields.
   return Object.freeze({ id: value.id.toLowerCase(), leaseId: value.leaseId.toLowerCase(), sha256: value.sha256,
     byteSize: value.byteSize, durationMs: value.durationMs, completedMs: value.completedMs,
-    model: value.model, attempts: value.attempts, ...(value.pipeline ? { pipeline: value.pipeline } : {}) });
+    model: value.model, attempts: value.attempts, ...(value.pipeline ? { pipeline: value.pipeline } : {}),
+    ...(value.contextTitle !== undefined ? { contextTitle: value.contextTitle } : {}),
+    ...(value.bilibili ? { bilibili: bilibiliReviewSource(value.bilibili) } : {}) });
 }
 
 function deadline(parent, totalMs, idleMs) {
@@ -146,7 +151,8 @@ async function pause(ms, signal) {
 export function createRemoteClient(settings, { fetchImpl = fetch } = {}) {
   const config = remoteSettings({ YUQU_ORIGIN: settings?.origin, YUQU_ASR_WORKER_TOKEN: settings?.token,
     YUQU_ASR_WORKER_ID: settings?.workerId });
-  const headers = { Authorization: `Bearer ${config.token}`, 'x-yuqu-asr-worker': config.workerId };
+  const headers = { Authorization: `Bearer ${config.token}`, 'x-yuqu-asr-worker': config.workerId,
+    'x-yuqu-asr-context': 'title-v1', 'x-yuqu-asr-bilibili': 'visual-v1' };
   async function request(path, { method = 'POST', body, signal, empty = false, retry = false } = {}) {
     for (let attempt = 1; attempt <= (retry ? 3 : 1); attempt++) {
       const scope = deadline(signal, 15000);
@@ -186,7 +192,7 @@ export function createRemoteClient(settings, { fetchImpl = fetch } = {}) {
     complete: (task, signal) => action(task, 'complete', undefined, signal),
     fail: (task, signal) => action(task, 'fail', undefined, signal),
     async download(taskValue, directory, signal) {
-      const task = validateRemoteTask(taskValue), scope = deadline(signal, 300000, 15000);
+      const task = validateRemoteTask(taskValue), scope = deadline(signal, DOWNLOAD_DEADLINE_MS, 15000);
       let file, part, owned = false, reader, response;
       try {
         if (typeof directory !== 'string' || !isAbsolute(directory) || !(await stat(directory)).isDirectory()) {

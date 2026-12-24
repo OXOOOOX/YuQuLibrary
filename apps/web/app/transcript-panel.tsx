@@ -266,6 +266,7 @@ export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable,
     {error ? <p className="error" role="alert">{error}</p> : null}{notice ? <p className="muted" role="status">{notice}</p> : null}
     {job?.error ? <p className="error">{job.error}</p> : null}{job?.status === 'failed' ? <button disabled={busy} onClick={() => { void loadRef.current(true); }}>重试转写</button> : null}
     <ChaptersPanel mediaVersionId={mediaVersionId} audioAvailable={audioAvailable} contextOpen={chapterContext !== null}
+      playbackBusy={playbackBusy} onPlayFrom={chapter => { void playSentence(chapter.startMs); }}
       onViewChapter={openChapter} onPlayChapter={chapter => { void play(mediaVersionId, chapter.startMs, chapter.endMs); }} />
     <SummariesPanel mediaVersionId={mediaVersionId} audioAvailable={audioAvailable} playbackBusy={playbackBusy} active={active}
       transcriptReady={job?.status === 'ready' && job.completedMs === job.durationMs} play={play} />

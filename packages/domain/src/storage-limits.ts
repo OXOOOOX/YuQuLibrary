@@ -1,7 +1,8 @@
+import { MAX_IMPORT_BYTES } from './media-limits.ts';
 import type { PoolClient } from 'pg';
 import { AppError } from './errors.ts';
 
-export const MAX_IMPORT_BYTES = 100 * 1024 * 1024;
+export { MAX_IMPORT_BYTES };
 export const IMPORT_ITEM_LIMIT = 50;
 export interface StorageUsage {
   usedBytes: number; reservedBytes: number; reclaimingBytes: number;
@@ -10,7 +11,7 @@ export interface StorageUsage {
 export const STORAGE_KEY = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.media$/;
 export function storageLimitBytes(): number {
   const raw = process.env.YUQU_USER_STORAGE_LIMIT_BYTES;
-  const value = raw === undefined ? 1024 * 1024 * 1024 : /^\d+$/.test(raw) ? Number(raw) : NaN;
+  const value = raw === undefined ? 5 * MAX_IMPORT_BYTES : /^\d+$/.test(raw) ? Number(raw) : NaN;
   if (!Number.isSafeInteger(value) || value <= 0) throw new AppError(503, 'STORAGE_CONFIG_INVALID', '容量配置暂时不可用。');
   return value;
 }

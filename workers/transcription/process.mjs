@@ -1,10 +1,13 @@
 import { spawn, execFile } from 'node:child_process';
 import { createReadStream, existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { isAbsolute, resolve, relative, sep } from 'node:path';
+import { isAbsolute, join, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTranscriptionWorkspace } from './workspace.mjs';
-import { claimTranscript, renewTranscript, saveTranscriptChunk, completeTranscript, failTranscript } from '../../packages/domain/src/transcripts.ts';
+import { claimTranscript, renewTranscript, saveTranscriptChunk, completeTranscript, failTranscript, validateTranscriptChunk } from '../../packages/domain/src/transcripts.ts';
+import { createReviewVideoSource } from './review-video-windows.mjs';
+import { createVisualReviewer } from './visual-review.mjs';
 import {
   createInferenceDiagnosticCollector,
   safeDiagnosticForError,
@@ -19,6 +22,9 @@ export function inferenceSettings() {
     if (!value || !isAbsolute(value) || !existsSync(value)) throw new Error(`Missing local transcription setting: ${name}`);
     paths[name] = value;
   }
+  if (process.env.YUQU_VISUAL_MODEL_DIR && isAbsolute(process.env.YUQU_VISUAL_MODEL_DIR)) {
+    paths.YUQU_VISUAL_MODEL_DIR = process.env.YUQU_VISUAL_MODEL_DIR;
+  }
   return paths;
 }
 function inferenceEnvironment() {
@@ -28,6 +34,21 @@ function inferenceEnvironment() {
   return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.has(key.toLowerCase()))),
     PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_IMPLICIT_TOKEN: '1', TOKENIZERS_PARALLELISM: 'false' };
 }
+export function reviewedChunk(event, result, durationMs) {
+  // Aligned words are local frame-location hints. Publish only the durable transcript fields.
+  const { index, startMs, endMs, language } = event;
+  const base = { index, startMs, endMs, language, model: { ...event.model, visualReview: 'bilibili-v1' },
+    ...(event.splitCount ? { splitCount: event.splitCount } : {}), segments: event.segments };
+  if (!result.changes.length) return base;
+  const segments = result.segments.map((segment, index) => {
+    const edits = result.changes.filter(edit => edit.index === index).map(({ from, to, atMs }) => ({ from, to, atMs }));
+    return edits.length ? { ...segment, visualEdits: edits } : segment;
+  });
+  const corrected = { ...base, segments };
+  try { validateTranscriptChunk(corrected, durationMs); return corrected; }
+  catch { return base; }
+}
+
 export async function runEpisode(task, settings, signal, onChunk, spawnChild = spawn) {
   const directory = resolve(settings.MEDIA_STORAGE_DIR), audio = resolve(directory, task.storageKey);
   const childPath = relative(directory, audio);
@@ -38,16 +59,33 @@ export async function runEpisode(task, settings, signal, onChunk, spawnChild = s
   signal.throwIfAborted();
   const workspace = await createTranscriptionWorkspace(directory);
   const workDirectory = workspace.path;
+  const video = task.bilibili ? createReviewVideoSource({ ...task.bilibili, durationMs: task.durationMs },
+    workDirectory, signal, { onStrategy(detail) {
+      console.info(JSON.stringify({ event: 'transcription_video_background', jobId: task.id, ...detail }));
+    }, onUnavailable(reason, _retryable, attempt) {
+      console.info(JSON.stringify({ event: 'transcription_video_unavailable', jobId: task.id, reason, attempt }));
+    } }) : null;
+  const titleFile = join(workDirectory, 'context-title.txt');
+  const reviewer = task.bilibili ? createVisualReviewer({ title: task.contextTitle ?? '',
+    titleFile: task.contextTitle !== undefined ? titleFile : undefined, durationMs: task.durationMs,
+    settings, workDirectory, signal, getVideo: video.getVideo, attachChild: pid => workspace.attachChild(pid, 'reviewerPid') }) : null;
   let child;
   try {
+    if (task.contextTitle !== undefined) {
+      await writeFile(titleFile, task.contextTitle, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      signal.throwIfAborted();
+    }
     child = spawnChild(settings.YUQU_ASR_PYTHON, [fileURLToPath(new URL('./episode.py', import.meta.url)),
     '--audio', audio, '--model-path', settings.YUQU_ASR_MODEL_DIR, '--aligner-path', settings.YUQU_ASR_ALIGNER_DIR,
     '--manifest', settings.modelManifestPath ?? fileURLToPath(new URL('./model-manifest.json', import.meta.url)), '--ffmpeg-path', settings.YUQU_ASR_FFMPEG,
     '--duration-ms', String(task.durationMs), '--resume-ms', String(task.completedMs), '--work-dir', workDirectory,
+    ...(task.contextTitle !== undefined ? ['--context-title-file', titleFile] : []),
+    ...(reviewer ? ['--notify-first-speech'] : []),
     ...(settings.diagnosticsPath ? ['--diagnostics', settings.diagnosticsPath] : []),
     '--pipeline', settings.pipeline ?? task.pipeline ?? 'legacy-v2'],
       { env: inferenceEnvironment(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
   } catch {
+    await reviewer?.close();
     await workspace.remove();
     throw safeInferenceFailure();
   }
@@ -81,8 +119,9 @@ export async function runEpisode(task, settings, signal, onChunk, spawnChild = s
   };
   signal.addEventListener('abort', stop, { once: true });
   if (signal.aborted) stop();
-  const resetDeadline = () => { clearTimeout(timer); timer = setTimeout(stop, 300000); };
-  resetDeadline();
+  const resetDeadline = (ms = 300000) => { clearTimeout(timer); timer = setTimeout(stop, ms); };
+  // First chunk includes the sample-count pass, any resume skip and model loading.
+  resetDeadline(20 * 60 * 1000);
   try {
     if (child.pid) await workspace.attachChild(child.pid);
     if (settings.modelLease && child.pid) {
@@ -100,15 +139,31 @@ export async function runEpisode(task, settings, signal, onChunk, spawnChild = s
       while ((newline = pending.indexOf('\n')) >= 0) {
         const line = pending.slice(0, newline).trim(); pending = pending.slice(newline + 1);
         if (!line) continue;
-        const event = JSON.parse(line);
+        let event = JSON.parse(line);
         signal.throwIfAborted();
-        if (event.type === 'chunk' && !done) {
+        if (event.type === 'firstSpeech' && reviewer && !done) {
+          reviewer.prepare();
+        } else if (event.type === 'chunk' && !done) {
           if (event.startMs !== lastEnd) throw new Error('Inference chunks out of order');
+          if (reviewer) {
+            // ASR is waiting for its ACK. Video fetch and review have their own deadlines.
+            clearTimeout(timer);
+            const result = await reviewer.review(event.segments, event.words);
+            signal.throwIfAborted();
+            resetDeadline();
+            event = reviewedChunk(event, result, task.durationMs);
+            console.info(JSON.stringify({ event: 'transcription_visual_review', jobId: task.id, chunk: event.index,
+              candidates: result.candidates, frames: result.frames, ocrFrames: result.ocrFrames,
+              modelDecisions: result.modelDecisions, unchangedOnScreen: result.unchangedOnScreen,
+              changes: event.segments.reduce((count, segment) => count + (segment.visualEdits?.length ?? 0), 0),
+              ...(result.reason ? { reason: result.reason } : {}) }));
+          }
           await onChunk(event);
           signal.throwIfAborted();
           lastEnd = event.endMs;
           resetDeadline();
           child.stdin.write('continue\n');
+          video?.afterPublish({ startMs: event.startMs, endMs: event.endMs });
         } else if (event.type === 'done' && !done && event.durationMs === task.durationMs && lastEnd === task.durationMs) {
           done = true;
         } else throw new Error('Unexpected inference event');
@@ -126,7 +181,8 @@ export async function runEpisode(task, settings, signal, onChunk, spawnChild = s
     try {
       if (attached) await settings.modelLease.detachChild(child.pid);
     } finally {
-      await workspace.remove();
+      try { await reviewer?.close(); }
+      finally { try { await video?.close(); } finally { await workspace.remove(); } }
     }
   }
 }
@@ -156,7 +212,7 @@ export async function processClaimedTask(task, settings, stopSignal, operations,
     void operations.renew(task).then(ok => { if (!ok) controller.abort(); }, () => controller.abort())
       .finally(() => { renewing = false; });
   }, 15000);
-  const limit = setTimeout(abort, 6 * 3600000);
+  const limit = setTimeout(abort, Math.max(6 * 3600000, Math.ceil(task.durationMs * 1.5)));
   console.info(JSON.stringify({ event: 'transcription_started', jobId: task.id, resumeMs: task.completedMs }));
   try {
     if (task.completedMs < task.durationMs) {

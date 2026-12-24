@@ -29,7 +29,8 @@ async function inspect(root, path) {
         typeof owner.nonce !== 'string' || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(owner.nonce) ||
         owner.workspace !== name || typeof owner.root !== 'string' || !samePath(owner.root, root) ||
         (owner.childPid !== undefined && !validPid(owner.childPid)) ||
-        Object.keys(owner).some(key => !['kind', 'nodePid', 'nonce', 'workspace', 'root', 'childPid'].includes(key))) return null;
+        (owner.reviewerPid !== undefined && !validPid(owner.reviewerPid)) ||
+        Object.keys(owner).some(key => !['kind', 'nodePid', 'nonce', 'workspace', 'root', 'childPid', 'reviewerPid'].includes(key))) return null;
     return { owner, directory };
   } catch { return null; }
 }
@@ -51,7 +52,8 @@ async function removeMarked(root, path, expectedNonce = null) {
     value.directory.dev === initial.directory.dev && value.directory.ino === initial.directory.ino &&
     (expectedNonce === null ? !alive(value.owner.nodePid) :
       value.owner.nonce === expectedNonce && value.owner.nodePid === process.pid) &&
-    (value.owner.childPid === undefined || !alive(value.owner.childPid));
+    (value.owner.childPid === undefined || !alive(value.owner.childPid)) &&
+    (value.owner.reviewerPid === undefined || !alive(value.owner.reviewerPid));
   if (!canRemove(initial)) return false;
   try {
     if (!await containsNoLinks(path)) return false;
@@ -112,13 +114,14 @@ export async function createTranscriptionWorkspace(directory) {
   catch (error) { await rmdir(path).catch(() => {}); throw error; }
   return {
     path,
-    async attachChild(pid) {
+    async attachChild(pid, slot = 'childPid') {
+      if (slot !== 'childPid' && slot !== 'reviewerPid') throw new Error('Invalid inference workspace ownership');
       const current = await inspect(root, path);
       if (!validPid(pid) || pid === process.pid || !current || current.owner.nonce !== owner.nonce ||
-          current.owner.nodePid !== process.pid || current.owner.childPid !== undefined) {
+          current.owner.nodePid !== process.pid || current.owner[slot] !== undefined) {
         throw new Error('Invalid inference workspace ownership');
       }
-      await writeMarker(path, { ...current.owner, childPid: pid });
+      await writeMarker(path, { ...current.owner, [slot]: pid });
     },
     async remove() {
       if (!await removeMarked(root, path, owner.nonce)) throw new Error('Inference workspace cleanup deferred');

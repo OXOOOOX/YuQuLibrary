@@ -191,12 +191,12 @@ test('abort before open and during a stalled body stops promptly without reconne
 });
 
 test('size limit applies to declared and streamed bytes, never restarting or writing the excess', async () => {
-  const limit = 100 * 1024 * 1024;
+  const limit = 1024 ** 3;
   const declared = transport([response([], { headers: { 'content-length': String(limit + 1), etag } })]), disk = memoryFile();
   await assert.rejects(createMediaDownloader({ ...declared, openFile: disk.openFile })(source, 'unused', new AbortController().signal), { code: 'MEDIA_TOO_LARGE' });
   assert.equal(disk.writes.length, 0);
   let stored = 0, closed = false;
-  const block = Buffer.alloc(4 * 1024 * 1024), chunks = [...Array(25).fill(block), Buffer.from('x')];
+  const block = Buffer.alloc(4 * 1024 * 1024), chunks = [...Array(limit / block.length).fill(block), Buffer.from('x')];
   const streamed = transport([response(chunks)]);
   await assert.rejects(createMediaDownloader({ ...streamed, openFile: async () => ({
     async write(_chunk, _offset, length) { stored += length; return { bytesWritten: length }; },

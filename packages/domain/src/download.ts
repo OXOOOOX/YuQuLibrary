@@ -1,12 +1,12 @@
+import { MAX_IMPORT_BYTES } from './media-limits.ts';
 import { open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { openRemote, type RemoteResponse, type RemoteOptions } from './remote.ts';
 import { AppError } from './errors.ts';
 
-const MAX_BYTES = 100 * 1024 * 1024;
 const MAX_CONNECTIONS = 3;
 const failures = {
-  MEDIA_TOO_LARGE: [400, '音频超过当前 100 MB 上限。'],
+  MEDIA_TOO_LARGE: [400, '音频超过当前 1 GiB 上限。'],
   MEDIA_RESPONSE_INVALID: [502, '音频来源返回的内容信息不一致，请重新导入。'],
   MEDIA_RESUME_INVALID: [502, '音频来源无法安全续传，请重新导入。'],
   MEDIA_DOWNLOAD_TRUNCATED: [502, '音频下载未完成，请稍后重试。'],
@@ -109,7 +109,7 @@ export function createMediaDownloader({ openTransport = openRemote, openFile = o
                 contentLength !== expectedBytes! - byteSize) throw failure('MEDIA_RESUME_INVALID');
           } else {
             if (response.statusCode !== 200 || response.headers['content-range'] !== undefined) throw failure('MEDIA_RESPONSE_INVALID');
-            if (contentLength !== null && contentLength > MAX_BYTES) throw failure('MEDIA_TOO_LARGE');
+            if (contentLength !== null && contentLength > MAX_IMPORT_BYTES) throw failure('MEDIA_TOO_LARGE');
             expectedBytes = contentLength;
             etag = strongEtag(response.headers.etag);
             finalUrl = response.sourceUrl;
@@ -118,7 +118,7 @@ export function createMediaDownloader({ openTransport = openRemote, openFile = o
           for await (const raw of response) {
             checkAbort(signal);
             const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-            if (chunk.length > MAX_BYTES - byteSize) throw failure('MEDIA_TOO_LARGE');
+            if (chunk.length > MAX_IMPORT_BYTES - byteSize) throw failure('MEDIA_TOO_LARGE');
             if (expectedBytes !== null && chunk.length > expectedBytes - byteSize) throw failure('MEDIA_RESPONSE_INVALID');
             let written = 0;
             while (written < chunk.length) {

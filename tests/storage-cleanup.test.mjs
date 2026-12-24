@@ -32,10 +32,10 @@ test('cleanup does not follow a symlink to another file', async t => withDirecto
   catch(error) { if(error.code==='EPERM'){t.skip('This Windows account cannot create file symlinks');return;}throw error; }
   await assert.rejects(removeStorageFiles(directory,target),{code:'CLEANUP_PATH_INVALID'});assert.equal(await readFile(join(directory,other),'utf8'),'keep');
 }));
-test('storage quota defaults to one GiB and rejects invalid or unsafe configuration', () => {
+test('storage quota defaults to five GiB and rejects invalid or unsafe configuration', () => {
   const before=process.env.YUQU_USER_STORAGE_LIMIT_BYTES;
   try {
-    delete process.env.YUQU_USER_STORAGE_LIMIT_BYTES;assert.equal(storageLimitBytes(),1024**3);
+    delete process.env.YUQU_USER_STORAGE_LIMIT_BYTES;assert.equal(storageLimitBytes(),5*1024**3);
     process.env.YUQU_USER_STORAGE_LIMIT_BYTES='2147483648';assert.equal(storageLimitBytes(),2*1024**3);
     for(const raw of ['0','-1','Infinity','1.5','9007199254740993','']){process.env.YUQU_USER_STORAGE_LIMIT_BYTES=raw;assert.throws(storageLimitBytes,{code:'STORAGE_CONFIG_INVALID'});}
   } finally {if(before===undefined)delete process.env.YUQU_USER_STORAGE_LIMIT_BYTES;else process.env.YUQU_USER_STORAGE_LIMIT_BYTES=before;}

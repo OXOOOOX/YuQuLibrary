@@ -1,3 +1,4 @@
+import { PARTIAL_CLEANUP_DELAY_SECONDS, MAX_DURATION_MS } from './media-limits.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { AccountSession, ImportJob, LibraryItem } from '@yuqu/contracts';
@@ -9,6 +10,8 @@ import { openRemote, parseFeed, sourceUrl } from './remote.ts';
 import { isBilibiliUrl, isBilibiliShortUrl, parseBilibiliUrl, previewBilibili, resolveBilibiliSource } from './bilibili.ts';
 import { isDouyinUrl, parseDouyinUrl, resolveDouyinAudio, resolveDouyinSource } from './douyin.ts';
 import { assertStorageCapacity, enqueueCleanup, MAX_IMPORT_BYTES, readStorageUsage, STORAGE_KEY } from './storage-limits.ts';
+import { transcriptContextTitle, TRANSCRIPT_CHUNK_MS } from './transcript-context.ts';
+import type { BilibiliSubtitles } from './bilibili-subtitles.ts';
 
 type Row = Record<string, any>;
 const job = (row: Row): ImportJob => ({ id: row.id, title: row.title, sourceUrl: row.source_url, status: row.status,
@@ -76,7 +79,7 @@ export async function retryImport(pool: Pool, profile: AccountSession, id: strin
     if (row.status !== 'failed') return job(row);
     const pending = (await db.query("SELECT count(*)::int AS count FROM yuqu.import_jobs WHERE user_id=$1 AND status IN ('queued','downloading')", [profile.user.id])).rows[0].count;
     if (row.attempts >= 3 || pending >= 5) throw new AppError(429, 'IMPORT_LIMIT', '已达到重试或等待任务上限。');
-    if (row.lease_id) await enqueueCleanup(db, profile.user.id, `${row.id}-${row.lease_id}.media`, MAX_IMPORT_BYTES, true, 360);
+    if (row.lease_id) await enqueueCleanup(db, profile.user.id, `${row.id}-${row.lease_id}.media`, MAX_IMPORT_BYTES, true, PARTIAL_CLEANUP_DELAY_SECONDS);
     await assertStorageCapacity(db, profile.user.id);
     return job((await db.query("UPDATE yuqu.import_jobs SET status='queued',error=NULL,lease_id=NULL,lease_until=NULL,available_at=now(),updated_at=now() WHERE id=$1 RETURNING *", [id])).rows[0]);
   });
@@ -161,7 +164,7 @@ export async function claimImport(pool: Pool): Promise<ClaimedImport | null> {
       const row = (await db.query("SELECT * FROM yuqu.import_jobs WHERE id=$1 AND ((status='queued' AND available_at<=now()) OR (status='downloading' AND lease_until<now())) FOR UPDATE SKIP LOCKED", [candidate.id])).rows[0];
       if (!row) return null;
       if (row.status === 'downloading' && row.lease_id) {
-        await enqueueCleanup(db, row.user_id, `${row.id}-${row.lease_id}.media`, MAX_IMPORT_BYTES, true, 360);
+        await enqueueCleanup(db, row.user_id, `${row.id}-${row.lease_id}.media`, MAX_IMPORT_BYTES, true, PARTIAL_CLEANUP_DELAY_SECONDS);
         await db.query("UPDATE yuqu.import_jobs SET status='queued',lease_id=NULL,lease_until=NULL,updated_at=now() WHERE id=$1", [row.id]);
       }
       if (row.attempts >= 3) {
@@ -185,6 +188,7 @@ export async function renewImport(pool: Pool, item: ClaimedImport): Promise<bool
   return !!(await pool.query("UPDATE yuqu.import_jobs SET lease_until=now()+interval '90 seconds',updated_at=now() WHERE id=$1 AND lease_id=$2 AND status='downloading' AND lease_until>now()", [item.id, item.leaseId])).rowCount;
 }
 export interface ImportedFile { storageKey: string; mimeType: string; byteSize: number; sha256: string; durationMs: number;
+  subtitles?: BilibiliSubtitles | null;
   source?: { kind: 'bilibili'; url: string; title: string; bvid: string; cid: number; page: number } |
     { kind: 'douyin'; url: string; title: string; itemId: string } }
 export async function completeImport(pool: Pool, item: ClaimedImport, file: ImportedFile): Promise<boolean> {
@@ -192,13 +196,32 @@ export async function completeImport(pool: Pool, item: ClaimedImport, file: Impo
     await db.query('SELECT id FROM yuqu.users WHERE id=$1 FOR NO KEY UPDATE', [item.userId]);
     const row = (await db.query("SELECT id FROM yuqu.import_jobs WHERE id=$1 AND lease_id=$2 AND status='downloading' AND lease_until>now() FOR UPDATE", [item.id, item.leaseId])).rows[0];
     if (!row) return false;
-    if (!Number.isSafeInteger(file.byteSize) || file.byteSize <= 0 || file.byteSize > MAX_IMPORT_BYTES || !STORAGE_KEY.test(file.storageKey)) {
-      throw new AppError(400, 'IMPORT_FILE_INVALID', '音频文件大小或存储标识无效。');
+    if (!Number.isSafeInteger(file.byteSize) || file.byteSize <= 0 || file.byteSize > MAX_IMPORT_BYTES ||
+        !Number.isSafeInteger(file.durationMs) || file.durationMs <= 0 || file.durationMs > MAX_DURATION_MS || !STORAGE_KEY.test(file.storageKey)) {
+      throw new AppError(400, 'IMPORT_FILE_INVALID', '音频文件大小、时长或存储标识无效。');
     }
     const mediaId = randomUUID(), contentId = randomUUID();
     const title = file.source?.title ?? item.title;
     await db.query('INSERT INTO yuqu.media_versions(id,content_id,title,duration_ms,owner_user_id,storage_key,mime_type,byte_size,sha256,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)', [mediaId, contentId, title, file.durationMs, item.userId, file.storageKey, file.mimeType, file.byteSize, file.sha256, JSON.stringify(file.source ?? { kind: 'audio', url: item.sourceUrl })]);
-    await db.query('INSERT INTO yuqu.transcript_jobs(id,media_version_id,user_id) VALUES($1,$2,$3)', [randomUUID(), mediaId, item.userId]);
+    const jobId = randomUUID();
+    if (file.source?.kind === 'bilibili' && file.subtitles) {
+      const { segments, language, source } = file.subtitles;
+      const revision = createHash('sha256').update(JSON.stringify(segments)).digest('hex');
+      const model = { id: source, revision: `sha256:${revision}`, pipeline: 'bilibili-subtitle-v1' };
+      await db.query(`INSERT INTO yuqu.transcript_jobs(id,media_version_id,user_id,status,completed_ms,model,model_info)
+        VALUES($1,$2,$3,'ready',$4,$5,$6)`, [jobId, mediaId, item.userId, file.durationMs, `${source}@${model.revision}`, model]);
+      // Keep the original cue intact even when it straddles a page boundary.
+      const chunks = Array.from({ length: Math.ceil(file.durationMs / TRANSCRIPT_CHUNK_MS) }, (_, index) => ({
+        idx: index, lo: index * TRANSCRIPT_CHUNK_MS, hi: Math.min((index + 1) * TRANSCRIPT_CHUNK_MS, file.durationMs), cues: [] as typeof segments
+      }));
+      for (const cue of segments) chunks[Math.floor(cue.startMs / TRANSCRIPT_CHUNK_MS)].cues.push(cue);
+      await db.query(`INSERT INTO yuqu.transcript_chunks(job_id,chunk_index,start_ms,end_ms,segments,language)
+        SELECT $1,idx,lo,hi,cues,$2 FROM jsonb_to_recordset($3::jsonb) AS c(idx int,lo int,hi int,cues jsonb)`,
+        [jobId, language, JSON.stringify(chunks)]);
+    } else {
+      await db.query('INSERT INTO yuqu.transcript_jobs(id,media_version_id,user_id,context_title,review_bilibili) VALUES($1,$2,$3,$4,$5)',
+        [jobId, mediaId, item.userId, transcriptContextTitle(title), file.source?.kind === 'bilibili']);
+    }
     await db.query("UPDATE yuqu.import_jobs SET status='ready',media_version_id=$2,title=$3,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE id=$1", [item.id, mediaId, title]);
     await db.query("UPDATE yuqu.import_jobs SET available_at=now() WHERE user_id=$1 AND status='queued' AND available_at>now()", [item.userId]);
     return true;
@@ -208,6 +231,6 @@ export async function failImport(pool: Pool, item: ClaimedImport, message: strin
   await transaction(pool, async db => {
     await db.query('SELECT id FROM yuqu.users WHERE id=$1 FOR NO KEY UPDATE', [item.userId]);
     const result = await db.query("UPDATE yuqu.import_jobs SET status='failed',error=$3,lease_until=NULL,updated_at=now() WHERE id=$1 AND lease_id=$2 AND status='downloading' AND lease_until>now()", [item.id,item.leaseId,message.slice(0,300)]);
-    if (result.rowCount) await enqueueCleanup(db, item.userId, `${item.id}-${item.leaseId}.media`, MAX_IMPORT_BYTES, true, 360);
+    if (result.rowCount) await enqueueCleanup(db, item.userId, `${item.id}-${item.leaseId}.media`, MAX_IMPORT_BYTES, true, PARTIAL_CLEANUP_DELAY_SECONDS);
   });
 }

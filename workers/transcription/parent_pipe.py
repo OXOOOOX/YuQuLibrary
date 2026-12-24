@@ -1,4 +1,5 @@
 """A private parent pipe gates model loading and owns decoder lifetimes."""
+from contextlib import contextmanager
 import os
 import queue
 import subprocess
@@ -102,26 +103,32 @@ class ParentPipe:
         if self._commands.get() != command.encode('ascii'):
             raise ParentPipeError('ACK_REQUIRED')
 
-    def run_decoder(self, command, *, timeout):
+    @contextmanager
+    def decoder(self, command, *, stdout=subprocess.DEVNULL):
         with self._lock:
             if self._closed:
                 raise ParentPipeError('ACK_REQUIRED')
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=stdout, stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
             self._children.add(child)
         try:
-            returncode = child.wait(timeout=timeout)
+            yield child
             with self._lock:
                 if self._closed:
                     raise ParentPipeError('ACK_REQUIRED')
-            return subprocess.CompletedProcess(command, returncode)
         finally:
             if child.poll() is None:
                 child.kill()
                 child.wait()
+            if child.stdout is not None:
+                child.stdout.close()
             with self._lock:
                 self._children.discard(child)
+
+    def run_decoder(self, command, *, timeout):
+        with self.decoder(command) as child:
+            return subprocess.CompletedProcess(command, child.wait(timeout=timeout))
 
     def close(self):
         with self._lock:

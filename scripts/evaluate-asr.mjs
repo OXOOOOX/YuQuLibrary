@@ -46,7 +46,7 @@ try {
     const old = JSON.parse(await readFile(join(dirname(source), 'execution-results.json'), 'utf8').catch(() => '{"results":[]}'));
     const prior = old.results.find(item => item.sampleKey === sample.sampleKey);
     const durationMs = sample.durationMs ?? (prior?.ok ? prior.durationMs : null);
-    if (!Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 14400000 || !sample.sha256 || !isAbsolute(sample.audioPath)) throw new Error('Unverified sample metadata.');
+    if (!Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 43200000 || !sample.sha256 || !isAbsolute(sample.audioPath)) throw new Error('Unverified sample metadata.');
     const completedMs = Number(args.get('resume-ms') ?? 0);
     if (!Number.isSafeInteger(completedMs) || completedMs < 0 || completedMs >= durationMs || completedMs % 30000) throw new Error('Invalid evaluation resume checkpoint.');
     const task = { id: randomUUID(), storageKey: relative(storage, sample.audioPath), sha256: sample.sha256,

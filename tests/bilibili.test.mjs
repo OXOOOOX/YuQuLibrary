@@ -142,11 +142,21 @@ test('audio CDN validation does not allow arbitrary Akamai, private hosts or cre
   }
   assert.equal(validateBilibiliAudioUrl('https://upos-sz-mirrorcoso1.bilivideo.com/a'), 'https://upos-sz-mirrorcoso1.bilivideo.com/a');
 });
-test('four-hour content selects a smaller audio track to remain within the byte limit', async () => {
-  const metadata = view(); metadata.data.pages[0].duration = 14400;
-  const playback = play(); playback.data.timelength = 14400000; playback.data.dash.audio = [audio(132000), audio(48000, 'low')];
+test('long-form Bili audio can exceed four hours and 100 MiB, but cannot exceed twelve hours', async () => {
+  const metadata = view(), playback = play();
+  metadata.data.pages[0].duration = 17971;
+  playback.data.timelength = 17970410;
+  playback.data.dash.audio = [audio(65673, 'low'), audio(80614, 'mid'), audio(135418, 'preferred')];
+  assert.match((await provider(metadata, playback).resolveBilibiliAudio(url, signal())).audioUrl, /preferred\.m4s/);
+  metadata.data.pages[0].duration = 43201;
+  await assert.rejects(provider(metadata, playback).resolveBilibiliAudio(url, signal()), { code: 'IMPORT_DURATION_EXCEEDED' });
+  assert.equal((await provider(metadata).previewBilibili(url, signal())).episodes.length, 1);
+});
+test('twelve-hour content selects a smaller audio track to remain within one GiB', async () => {
+  const metadata = view(); metadata.data.pages[0].duration = 43200;
+  const playback = play(); playback.data.timelength = 43200000; playback.data.dash.audio = [audio(200000), audio(132000, 'low')];
   assert.match((await provider(metadata, playback).resolveBilibiliAudio(url, signal())).audioUrl, /low\.m4s/);
-  playback.data.dash.audio = [audio(132000)];
+  playback.data.dash.audio = [audio(200000)];
   await assert.rejects(provider(metadata, playback).resolveBilibiliAudio(url, signal()), { code: 'BILIBILI_AUDIO_TOO_LARGE' });
   playback.data.dash.audio.push(audio(0));
   await assert.rejects(provider(metadata, playback).resolveBilibiliAudio(url, signal()), { code: 'BILIBILI_AUDIO_BITRATE_UNKNOWN' });

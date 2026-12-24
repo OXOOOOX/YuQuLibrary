@@ -10,6 +10,7 @@
     "./errors": "./src/errors.ts",
     "./validation": "./src/validation.ts",
     "./library": "./src/library.ts",
+    "./media-limits": "./src/media-limits.ts",
     "./remote": "./src/remote.ts",
     "./transcripts": "./src/transcripts.ts",
     "./chat": "./src/chat.ts",
@@ -17,7 +18,8 @@
     "./storage": "./src/storage.ts",
     "./knowledge": "./src/knowledge.ts",
     "./chapters": "./src/chapters.ts",
-    "./summaries": "./src/summaries.ts"
+    "./summaries": "./src/summaries.ts",
+    "./diagnostic-reports": "./src/diagnostic-reports.ts"
   },
   "dependencies": {
     "fast-xml-parser": "5.12.1",

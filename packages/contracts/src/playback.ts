@@ -66,6 +66,7 @@ export interface PlaybackReport {
 
 export interface TranscriptSegment { id: string; startMs: number; endMs: number; text: string }
 export interface TranscriptJob {
+  sourceLabel?: string;
   id: string; status: 'queued' | 'processing' | 'ready' | 'failed'; attempts: number;
   durationMs: number; completedMs: number; model: string | null; error: string | null; updatedAt: string;
 }

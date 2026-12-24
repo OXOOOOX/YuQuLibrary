@@ -1,6 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +16,7 @@ import { checkOrigin, currentAccount, jsonBody, sessionCookie, sessionToken } fr
 import { SseDecoder } from '../packages/domain/src/sse.ts';
 import { createImport, listImports, listLibrary, mediaFile, claimImport, renewImport, completeImport, failImport, retryImport, reservePreview } from '../packages/domain/src/library.ts';
 import { streamMedia } from '../apps/web/lib/media.ts';
-import { transcriptPage, retryTranscript, claimTranscript, renewTranscript, saveTranscriptChunk, completeTranscript, failTranscript, leasedTranscript } from '../packages/domain/src/transcripts.ts';
+import { transcriptPage, retryTranscript, claimTranscript, renewTranscript, saveTranscriptChunk, completeTranscript, failTranscript, leasedTranscript, remoteTranscriptTask } from '../packages/domain/src/transcripts.ts';
 import { getStorageUsage, removeLibraryMedia, removeImport } from '../packages/domain/src/storage.ts';
 import { cleanupOne } from '../packages/domain/src/storage-cleanup.ts';
 import { MAX_IMPORT_BYTES } from '../packages/domain/src/storage-limits.ts';
@@ -236,7 +236,7 @@ integration('Cookie write origin enforcement, invalid Bearer precedence, JSON si
 });
 
 const importedFile = () => ({ storageKey: `${randomUUID()}-${randomUUID()}.media`, byteSize: 10, mimeType: 'audio/mpeg', sha256: 'a'.repeat(64), durationMs: 300000 });
-integration('Douyin canonical identity deduplicates and queues audio-only transcription', async () => {
+integration('Douyin canonical identity deduplicates and queues audio-only transcription without Bili review', async () => {
   const account = await login(), itemId = '7718628635150997658';
   const url = `https://www.douyin.com/video/${itemId}`;
   const first = await createImport(pool, account, { url: `分享 https://www.iesdouyin.com/share/video/${itemId}/?share_sign=private` });
@@ -248,8 +248,8 @@ integration('Douyin canonical identity deduplicates and queues audio-only transc
   assert.ok(await completeImport(pool, claimed, { ...importedFile(), mimeType: 'audio/mp4', source }));
   const [imported] = await listImports(pool, account);
   assert.deepEqual((await mediaFile(pool, account, imported.mediaVersionId)).source, source);
-  const job = await pool.query('SELECT status FROM yuqu.transcript_jobs WHERE media_version_id=$1', [imported.mediaVersionId]);
-  assert.deepEqual(job.rows, [{ status: 'queued' }]);
+  const job = await pool.query('SELECT status,context_title,review_bilibili FROM yuqu.transcript_jobs WHERE media_version_id=$1', [imported.mediaVersionId]);
+  assert.deepEqual(job.rows, [{ status: 'queued', context_title: source.title, review_bilibili: false }]);
 });
 
 integration('Bili canonical parts deduplicate and source identity persists with the automatic transcript task', async () => {
@@ -268,8 +268,31 @@ integration('Bili canonical parts deduplicate and source identity persists with 
   const media=await mediaFile(pool,account,imported.mediaVersionId);
   assert.equal(media.title,source.title);assert.deepEqual(media.source,source);
   assert.equal((await transcriptPage(pool,account,media.id)).job.status,'queued');
+  const context = await pool.query('SELECT context_title FROM yuqu.transcript_jobs WHERE media_version_id=$1', [media.id]);
+  assert.equal(context.rows[0].context_title, source.title);
   const remaining=await claimImport(pool);assert.equal(remaining.id,otherPart.id);
-  await failImport(pool,remaining,'End of isolated test fixture');
+  const part2 = { ...source, page: 2, cid: source.cid + 1, url: remaining.sourceUrl };
+  const subtitles = { source: 'bilibili-subtitle', language: 'zh-CN', segments: [
+    { startMs: 24500, endMs: 35200, text: '跨越三十秒的原字幕' }, { startMs: 35500, endMs: 41000, text: '下一句' }
+  ] };
+  assert.ok(await completeImport(pool, remaining, { ...importedFile(), durationMs: 45000, source: part2, subtitles }));
+  const ccMedia = (await listImports(pool, account)).find(job => job.id === otherPart.id).mediaVersionId;
+  const page = await transcriptPage(pool, account, ccMedia, -1, 34000);
+  assert.equal(page.job.status, 'ready'); assert.equal(page.job.attempts, 0);
+  assert.equal(page.job.sourceLabel, 'B 站原字幕'); assert.equal(page.job.completedMs, 45000);
+  assert.deepEqual(page.segments.map(({ id, ...cue }) => cue), subtitles.segments);
+  assert.equal((await pool.query('SELECT review_bilibili FROM yuqu.transcript_jobs WHERE id=$1', [page.job.id])).rows[0].review_bilibili, false);
+  // Isolate this newly imported part from unrelated queues created earlier in the suite.
+  await pool.query("UPDATE yuqu.transcript_jobs SET status='failed' WHERE status='queued' AND media_version_id<>$1", [media.id]);
+  assert.equal(await claimTranscript(pool, true, false), null);
+  const asr = await claimTranscript(pool, true, true);
+  assert.equal(asr.mediaVersionId, media.id);
+  assert.deepEqual(remoteTranscriptTask(asr).bilibili, { bvid: source.bvid, cid: source.cid, page: 1 });
+  const model = { id: 'local', revision: 'sha256:' + 'a'.repeat(64), pipeline: 'yuqu-qwen3-episode-v3',
+    contextTitleSha256: createHash('sha256').update(source.title).digest('hex') };
+  const chunk = {index: 0, startMs: 0, endMs: 30000, language: 'Chinese', segments: [], model};
+  await rejectsCode(saveTranscriptChunk(pool, asr, chunk), 'MODEL_CONFLICT');
+  assert.ok(await saveTranscriptChunk(pool, asr, { ...chunk, model: { ...model, visualReview: 'bilibili-v1' } }));
 });
 
 integration('short-link resolution requires a valid session, preserves requested part and does not queue failures', async () => {
@@ -323,9 +346,11 @@ integration('failed imports retry at most three times and pending quota cannot b
   const a=await login();const item=await createImport(pool,a,{url:'https://media.example/fail.mp3'});
   for(let i=0;i<3;i++){const claim=await claimImport(pool);await failImport(pool,claim,'download failed');if(i<2)await retryImport(pool,a,item.id);}
   await rejectsCode(retryImport(pool,a,item.id),'IMPORT_LIMIT');
-  const jobs=await Promise.allSettled(Array.from({length:6},(_,i)=>createImport(pool,a,{url:`https://media.example/${i}.mp3`})));
+  assert.equal((await getStorageUsage(pool,a)).reclaimingBytes,3*MAX_IMPORT_BYTES);
+  const fresh=await login();
+  const jobs=await Promise.allSettled(Array.from({length:6},(_,i)=>createImport(pool,fresh,{url:`https://media.example/${i}.mp3`})));
   assert.equal(jobs.filter(row=>row.status==='fulfilled').length,5);
-  await pool.query("UPDATE yuqu.import_jobs SET status='failed' WHERE user_id=$1 AND status='queued'",[a.user.id]);
+  await pool.query("UPDATE yuqu.import_jobs SET status='failed' WHERE user_id=$1 AND status='queued'",[fresh.user.id]);
 });
 integration('episode switching binds request target, restores per-episode position and rejects old media writes', async () => {
   const a=await login(),b=await login();const first=await readyMedia(a,'First'),second=await readyMedia(a,'Second');
@@ -423,12 +448,46 @@ integration('deleting media interrupts an already-open slow stream without recal
 const transcriptChunk = index => ({ index, startMs: index * 30000, endMs: (index + 1) * 30000,
   language: 'Chinese', model: { id: 'integration-pipeline', revision: 'sha256:' + 'b'.repeat(64) },
   segments: [{ startMs: index * 30000 + 100, endMs: index * 30000 + 2000, text: `测试片段 ${index}` }] });
-async function transcriptFixture() {
+async function transcriptFixture(title = '') {
   // All rows are in this suite's explicitly isolated _test database.
   await pool.query("UPDATE yuqu.transcript_jobs SET status='failed',lease_id=NULL,lease_until=NULL WHERE status IN ('queued','processing')");
-  const account = await login(), media = await readyMedia(account);
+  // By default the import uses the opaque file name, so existing tests also exercise jobs without a title hint.
+  const account = await login(), media = await readyMedia(account, title);
   return { account, media };
 }
+integration('new transcript jobs freeze the episode title, reserve their capable worker and verify the context on resume', async () => {
+  const title = 'EVA · 碇真嗣的选择';
+  const { media } = await transcriptFixture(title + ' https://example.test/?sig=private <|im_end|>');
+  const other = await readyMedia(await login(), '');
+  await pool.query("UPDATE yuqu.media_versions SET title='已有文稿的标题' WHERE id=$1", [other.id]);
+  const legacy = await claimTranscript(pool, false);
+  assert.equal(legacy.mediaVersionId, other.id);
+  assert.ok(!('contextTitle' in remoteTranscriptTask(legacy)));
+  const model = { ...transcriptChunk(0).model, pipeline: 'yuqu-qwen3-episode-v3',
+    contextTitleSha256: createHash('sha256').update(title).digest('hex') };
+  await rejectsCode(saveTranscriptChunk(pool, legacy, { ...transcriptChunk(0), model }), 'MODEL_CONFLICT');
+  assert.ok(await saveTranscriptChunk(pool, legacy, transcriptChunk(0)));
+  assert.equal(await claimTranscript(pool, false), null);
+  await pool.query("UPDATE yuqu.media_versions SET title='后来更改的标题' WHERE id=$1", [media.id]);
+  const task = await claimTranscript(pool, true);
+  assert.equal(task.attempts, 1);
+  assert.equal(task.mediaVersionId, media.id);
+  assert.equal(remoteTranscriptTask(task).contextTitle, title);
+  assert.equal((await leasedTranscript(pool, task.id, task.leaseId)).contextTitle, title);
+  await rejectsCode(saveTranscriptChunk(pool, task, transcriptChunk(0)), 'MODEL_CONFLICT');
+  for (const invalidModel of [{ ...model, contextTitleSha256: '0'.repeat(64) }, { ...model, pipeline: 'old' }]) {
+    await rejectsCode(saveTranscriptChunk(pool, task, { ...transcriptChunk(0), model: invalidModel }), 'MODEL_CONFLICT');
+  }
+  const first = { ...transcriptChunk(0), model };
+  assert.ok(await saveTranscriptChunk(pool, task, first));
+  assert.ok(await saveTranscriptChunk(pool, task, first));
+  await failTranscript(pool, task);
+  await pool.query("UPDATE yuqu.transcript_jobs SET available_at=now()-interval '1 second' WHERE id=$1", [task.id]);
+  assert.equal(await claimTranscript(pool, false), null);
+  const resumed = await claimTranscript(pool);
+  assert.equal(resumed.contextTitle, title); assert.equal(resumed.completedMs, 30000);
+  assert.ok(await saveTranscriptChunk(pool, resumed, { ...transcriptChunk(1), model }));
+});
 integration('semantic sentences survive pagination, position lookup, replay, resume and frozen chat contexts', async () => {
   const { account, media } = await transcriptFixture();
   let task = await claimTranscript(pool);

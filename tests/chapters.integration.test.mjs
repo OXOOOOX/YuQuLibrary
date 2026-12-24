@@ -9,6 +9,8 @@ import { requestCode, verifyCode } from '../packages/domain/src/auth.ts';
 import { bridgeSeen } from '../packages/domain/src/chat.ts';
 import { generateChapters, chaptersPage, changeChapters, claimChapters, heartbeatChapters, finishChapters, failChapters, isChapterTask, CHAPTER_TASK_TYPE } from '../packages/domain/src/chapters.ts';
 import { removeLibraryMedia } from '../packages/domain/src/storage.ts';
+import { transcriptPage } from '../packages/domain/src/transcripts.ts';
+import { takeOver } from '../packages/domain/src/playback.ts';
 
 const url = process.env.YUQU_TEST_DATABASE_URL, pool = url ? new pg.Pool({ connectionString: url, max: 8 }) : null;
 const integration = (name, work) => test(name, { skip: !url }, work);
@@ -43,6 +45,28 @@ const response = (job, count = 1, continuesPrevious = false) => ({ continuesPrev
   title: `主题${i + 1}`, startSegmentId: `S${Math.floor(i * job.payload.segments.length / count) + 1}`, endSegmentId: `S${Math.floor((i + 1) * job.payload.segments.length / count)}`
 })) });
 const complete = (job, result = response(job)) => finishChapters(pool, agent, job.jobId, { leaseId: job.lease.id, result });
+
+integration('12h source keeps four-digit chunk IDs and can start playback at a late chapter', async () => {
+  const owner = await account(), source = await media(owner, 1440, 1);
+  const page = await generateChapters(pool, owner, source.id, { requestId: randomUUID() });
+  assert.equal(page.document.snapshot.throughMs, 43200000);
+  for (let i = 0; i < page.document.totalBatches; i++) {
+    const job = await claimChapters(pool, agent);
+    assert.equal(job.payload.durationMs, 43200000);
+    await complete(job, response(job, 10));
+  }
+  const result = await chaptersPage(pool, owner, source.id);
+  assert.equal(result.document.status, 'complete');
+  const last = result.chapters.at(-1);
+  assert.equal(last.endSegmentId, `${source.job}:1439:0`);
+  assert.ok(last.startMs > 11 * 3600000);
+  const text = await transcriptPage(pool, owner, source.id, -1, last.startMs);
+  assert.equal(text.segments[0].id, last.startSegmentId);
+  const played = await takeOver(pool, owner, { requestId: randomUUID(), expectedGeneration: 0,
+    mediaVersionId: source.id, positionMs: last.startMs });
+  assert.equal(played.snapshot.positionMs, last.startMs);
+  assert.equal(played.snapshot.mediaVersionId, source.id);
+});
 
 integration('chapter generation is owner-bound, idempotent, ready-only and negotiated with worker capabilities', async () => {
   const owner = await account(), stranger = await account(), source = await media(owner, 1, 3), requestId = randomUUID();

@@ -49,6 +49,82 @@ test('every resume redirect rechecks URL before connecting to a private address'
   assert.equal(calls[0].response.destroyed, true);
 });
 
+test('two fixed Bilibili review ranges use exact inclusive limits and revalidate redirected CDN destinations', async t => {
+  const host = 'mirror.bilivideo.com', next = 'next.bilivideo.cn';
+  const calls = transport(t, [
+    { status: 302, headers: { location: `https://${next}/movie` } }, { status: 206, body: 'parts' },
+    { status: 302, headers: { location: 'https://elsewhere.example/movie' } },
+    { status: 302, headers: { location: `https://${next}/movie` } },
+  ]);
+  const answers = [['8.8.8.8'], ['1.1.1.1'], ['8.8.8.8'], ['8.8.8.8'], ['1.1.1.1', '10.2.3.4']];
+  const lookups = [];
+  t.mock.method(dns, 'lookup', async name => {
+    lookups.push(name);
+    return answers.shift().map(address => ({ address, family: 4 }));
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const url = `https://${host}/movie`;
+  const bilibiliReviewRanges = { headerEnd: 65535, start: 65536, end: 65536 + 4 * 1024 * 1024 - 1 };
+  const options = { site: 'bilibili', bilibiliReviewRanges };
+  assert.equal(await consume(await openRemote(url, signal(), options)), 'parts');
+  for (const { options: request } of calls) {
+    assert.equal(request.headers.Range, 'bytes=0-65535,65536-4259839');
+    assert.equal(request.headers.Referer, 'https://www.bilibili.com/');
+    assert.equal(request.headers['If-Range'], undefined);
+  }
+  await assert.rejects(openRemote(url, signal(), options), { code: 'IMPORT_SOURCE_INVALID' });
+  await assert.rejects(openRemote(url, signal(), options), { code: 'IMPORT_SOURCE_INVALID' });
+  assert.deepEqual(lookups, [host, next, host, host, next]);
+  for (const changes of [
+    { site: undefined }, { range: { start: 0, end: 1 } }, { bilibiliReviewRanges: null },
+    ...[{headerEnd:-1},{headerEnd:65536},{start:65535},{end:65535},{end:4259840},
+      {start:100*1024*1024,end:100*1024*1024},{end:NaN},{start:'70000'},{end:69000.5}].map(fields =>
+      ({ bilibiliReviewRanges: {...bilibiliReviewRanges, ...fields} })),
+  ]) await assert.rejects(openRemote(url, signal(), {...options, ...changes}), { code: 'IMPORT_SOURCE_INVALID' });
+  assert.equal(calls.length, 4);
+});
+
+test('Bilibili address hints only select current public answers for the same CDN hostname', async t => {
+  const firstHost = 'first.bilivideo.com', nextHost = 'next.bilivideo.com';
+  const firstUrl = `https://${firstHost}/video`, nextUrl = `https://${nextHost}/video`;
+  const preferred = '8.8.8.8', alternate = '1.1.1.1';
+  const bilibiliAddressHint = Object.freeze({ hostname: firstHost, address: preferred });
+  const options = { site: 'bilibili', bilibiliAddressHint };
+  const calls = transport(t, [
+    { body: 'one' }, { body: 'two' }, { body: 'three' },
+    { status: 302, headers: { location: nextUrl } }, { body: 'four' }, { body: 'feed' },
+  ]);
+  const answers = [
+    [preferred, alternate], [alternate, preferred], [alternate], [preferred, '10.0.0.1'],
+    [alternate, preferred], [alternate, preferred], [alternate, preferred],
+  ];
+  const lookups = [];
+  t.mock.method(dns, 'lookup', async host => {
+    lookups.push(host);
+    return answers.shift().map(address => ({ address, family: 4 }));
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  await consume(await openRemote(firstUrl, signal(), { site: 'bilibili' }));
+  await consume(await openRemote(firstUrl, signal(), options)); // Same address, reordered answers.
+  await consume(await openRemote(firstUrl, signal(), options)); // Preferred address dropped.
+  await assert.rejects(openRemote(firstUrl, signal(), options), { code: 'IMPORT_SOURCE_INVALID' });
+  assert.equal(calls.length, 3);
+  await consume(await openRemote(firstUrl, signal(), options)); // Redirect to a different CDN hostname.
+  await consume(await openRemote(firstUrl, signal(), { bilibiliAddressHint })); // Ordinary public download.
+  assert.deepEqual(lookups, [firstHost, firstHost, firstHost, firstHost, firstHost, nextHost, firstHost]);
+  const pinned = [];
+  for (const { options } of calls) {
+    options.lookup('ignored', {}, (_error, address, family) => {
+      assert.equal(family, 4);
+      pinned.push(address);
+    });
+  }
+  assert.deepEqual(pinned, [preferred, preferred, alternate, preferred, alternate, alternate]);
+  assert.equal(calls.at(-1).options.headers.Referer, undefined);
+});
+
 test('manual redirects expose headers without connecting to the target and retain public-address pinning', async t => {
   const calls = transport(t, [{ status: 302, headers: { location: 'http://127.0.0.1/private' } }]);
   const result = await openRemote('https://8.8.8.8/a', signal(), { redirect: 'manual' });

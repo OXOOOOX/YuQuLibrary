@@ -1,3 +1,5 @@
+import { MAX_DURATION_MS } from './media-limits.ts';
+import { MAX_TRANSCRIPT_CHUNKS } from './transcript-context.ts';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolClient } from 'pg';
@@ -12,10 +14,9 @@ import { projectSentences, type SentenceChunk } from './transcript-sentences.ts'
 
 type Row = Record<string, any>;
 type SnapshotChunk = SentenceChunk & { start_ms: number; end_ms: number };
-const MAX_POSITION = 14_400_000;
 
 function selectionSource(input: unknown): TranscriptSelectionSource {
-  const value = object(input), transcriptJobId = uuid(value.transcriptJobId), throughMs = integer(value.throughMs, 1, MAX_POSITION);
+  const value = object(input), transcriptJobId = uuid(value.transcriptJobId), throughMs = integer(value.throughMs, 1, MAX_DURATION_MS);
   if (value.kind !== undefined && value.kind !== 'transcript-selection') throw invalid('请选择文稿片段。');
   const ids = value.segmentIds;
   if (!Array.isArray(ids) || ids.length < 1 || ids.length > 32 || ids.some(id => typeof id !== 'string' || id.length > 80) || new Set(ids).size !== ids.length) {
@@ -26,7 +27,7 @@ function selectionSource(input: unknown): TranscriptSelectionSource {
 
 /** Projects only committed chunks visible at the requested watermark, never future continuations. */
 export function projectTranscriptSnapshot(jobId: string, pipeline: string | undefined, chunks: SnapshotChunk[], throughMs: number): TranscriptSegment[] {
-  if (chunks.length > 480 || chunks.length === 0 || chunks.at(-1)!.end_ms !== throughMs ||
+  if (chunks.length > MAX_TRANSCRIPT_CHUNKS || chunks.length === 0 || chunks.at(-1)!.end_ms !== throughMs ||
       chunks.some((chunk, index) => chunk.chunk_index !== index || chunk.start_ms !== (chunks[index - 1]?.end_ms ?? 0) || chunk.end_ms > throughMs)) {
     throw new AppError(409, 'TRANSCRIPT_SNAPSHOT_INVALID', '文稿范围已经无效，请重新打开文稿。');
   }
@@ -43,7 +44,7 @@ export async function readSnapshot(db: PoolClient, account: AccountSession, medi
   if (snapshot.transcriptJobId !== transcript.id || snapshot.throughMs > transcript.completed_ms) {
     throw new AppError(409, 'TRANSCRIPT_SNAPSHOT_INVALID', '文稿范围已经无效，请重新打开文稿。');
   }
-  const chunks = (await db.query('SELECT chunk_index,start_ms,end_ms,segments FROM yuqu.transcript_chunks WHERE job_id=$1 AND end_ms<=$2 ORDER BY chunk_index LIMIT 481', [transcript.id, snapshot.throughMs])).rows;
+  const chunks = (await db.query('SELECT chunk_index,start_ms,end_ms,segments FROM yuqu.transcript_chunks WHERE job_id=$1 AND end_ms<=$2 ORDER BY chunk_index LIMIT $3', [transcript.id, snapshot.throughMs, MAX_TRANSCRIPT_CHUNKS + 1])).rows;
   const segments = projectTranscriptSnapshot(transcript.id, transcript.model_info?.pipeline, chunks, snapshot.throughMs);
   return { media, transcript, snapshot, segments };
 }
@@ -89,7 +90,7 @@ export async function searchTranscript(pool: Pool, account: AccountSession, medi
   if (cursor) {
     const page = decodeCursor(cursor);
     if (page.v !== 1 || page.mediaId !== mediaId || page.query !== query) throw invalid('分页与搜索内容不一致，请重新搜索。');
-    requested = { transcriptJobId: uuid(page.transcriptJobId), throughMs: integer(page.throughMs, 1, MAX_POSITION) };
+    requested = { transcriptJobId: uuid(page.transcriptJobId), throughMs: integer(page.throughMs, 1, MAX_DURATION_MS) };
     offset = integer(page.offset, 0, 1_000_000);
   }
   return transaction(pool, async db => {
@@ -157,7 +158,7 @@ export async function createSavedItem(pool: Pool, account: AccountSession, input
   let source: SavedItemSource;
   if (rawSource.kind === 'transcript-selection') source = selectionSource(rawSource);
   else if (rawSource.kind === 'answer') source = { kind: 'answer', turnId: uuid(rawSource.turnId) };
-  else if (rawSource.kind === 'playback-moment') source = { kind: 'playback-moment', positionMs: integer(rawSource.positionMs, 0, MAX_POSITION) };
+  else if (rawSource.kind === 'playback-moment') source = { kind: 'playback-moment', positionMs: integer(rawSource.positionMs, 0, MAX_DURATION_MS) };
   else throw invalid('收藏来源无效。');
   const intent = { mediaVersionId: mediaId, source, note };
   return transaction(pool, async db => {

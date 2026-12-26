@@ -192,8 +192,15 @@ summary { cursor: pointer; color: #595959; }
 .persistent-player .controls { gap: 7px; }
 .persistent-player .controls button, .persistent-player select { padding: 7px 10px; }
 .persistent-player .sync-status { margin-top: 6px; }
-.remember-moment { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--muted); font-size: 12px; }
-.remember-moment button { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; min-height: 36px; padding: 6px 10px; }
+.player-shortcuts, .remember-moment { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.player-shortcuts { margin-top: 8px; flex-wrap: wrap; }
+.player-shortcuts button { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; min-height: 44px; padding: 6px 10px; }
+.player-shortcuts > button { color: #365d7b; }
+@media (max-width: 369px) {
+  .player-shortcuts .find-chapter { min-width: 44px; justify-content: center; }
+  .player-shortcuts .find-chapter span { display: none; }
+}
+.remember-moment span:empty { display: none; }
 .remember-moment span { overflow-wrap: anywhere; }
 .persistent-player > .muted { font-size: 12px; }
 .library-detail, .listening-detail { display: grid; gap: 16px; }
@@ -220,6 +227,7 @@ summary { cursor: pointer; color: #595959; }
 .chapters-collapsed { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0; }
 .chapters-panel { display: grid; gap: 10px; padding: 14px 0 4px; border-top: 1px solid var(--border); scroll-margin-top: var(--player-height); }
 .chapters-panel:focus:not(:focus-visible) { outline: none; }
+.chapters-panel:focus-visible { outline: 2px solid var(--focus); outline-offset: 5px; border-radius: 6px; }
 .chapters-collapsed button, .chapters-heading button, .chapters-panel .transcript-navigation button { min-height: 44px; }
 .chapter-context-heading { position: sticky; top: var(--player-height); z-index: 3; background: var(--page); border-bottom: 1px solid var(--border); display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 6px 0; }
 .chapter-context-heading strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -227,9 +235,15 @@ summary { cursor: pointer; color: #595959; }
 .chapter-context-heading p { grid-column: 1 / -1; }
 .chapters-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
 .chapters-heading h2 { font-size: 16px; margin: 0; }
-.chapters-heading h2 span { margin-left: 10px; font-size: 13px; font-weight: normal; color: var(--muted); }
+.chapters-heading h2 span { display: inline-block; margin-left: 10px; font-size: 13px; font-weight: normal; color: var(--muted); }
 .chapters-heading p { margin: 5px 0 0; font-size: 13px; line-height: 1.5; }
 .chapters-heading button { flex-shrink: 0; }
+.chapter-search { display: flex; min-width: 0; align-items: center; gap: 6px; }
+.chapter-search input { width: 0; min-width: 0; flex: 1; min-height: 44px; padding: 8px 12px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; font: inherit; }
+.chapter-search button { min-height: 44px; padding-inline: 12px; white-space: nowrap; }
+.chapter-search .text-button { font-size: 14px; color: #365d7b; }
+.chapter-results { overflow-wrap: anywhere; margin: 0; }
+.chapter-item:focus { outline: 2px solid var(--focus); outline-offset: -2px; }
 .chapters-status { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 12px; border-radius: 10px; background: var(--accent-soft); color: #365d7b; font-size: 13px; }
 .chapter-list { list-style: none; padding: 0; margin: 0; display: grid; }
 .chapter-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 14px 10px; border-bottom: 1px solid var(--border); scroll-margin-block: var(--player-height) 72px; }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import type { Chapter, ChapterDocument, ChaptersPage } from '@yuqu/contracts';
 import { knowledgeApi, time } from './knowledge-ui';
 
@@ -8,10 +8,18 @@ function statusLabel(status: ChapterDocument['status']): string {
   return ({ queued: '等待整理', running: '正在整理', complete: '章节已完成', failed: '整理失败', cancelled: '已停止' } as const)[status];
 }
 
+export interface ChapterNavigation {
+  locate(atMs: number): void;
+  find(): void;
+}
+
 export interface ChaptersPanelProps {
   mediaVersionId: string;
   audioAvailable: boolean;
   positionMs: number | null;
+  playing: boolean;
+  navigationRef: Ref<ChapterNavigation>;
+  onLocate: () => void;
   playbackBusy: boolean;
   onPlayFrom: (chapter: Chapter) => void;
   contextOpen: boolean;
@@ -19,12 +27,16 @@ export interface ChaptersPanelProps {
   onPlayChapter: (chapter: Chapter) => void;
 }
 
-export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, playbackBusy, onPlayFrom, contextOpen, onViewChapter, onPlayChapter }: ChaptersPanelProps) {
+interface ChapterView { after: number; query: string; atMs?: number }
+
+export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, playing, navigationRef, onLocate, playbackBusy, onPlayFrom, contextOpen, onViewChapter, onPlayChapter }: ChaptersPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [page, setPage] = useState<ChaptersPage | null>(null);
-  const [after, setAfter] = useState<number | null>(null);
-  const [pageStarts, setPageStarts] = useState([0]);
-  const pageStart = pageStarts.at(-1) ?? 0;
+  const [input, setInput] = useState('');
+  const [appliedQuery, setAppliedQuery] = useState('');
+  const requested = useRef<ChapterView>({ after: 0, query: '' });
+  const unfilteredStart = useRef(0);
+  const pageStart = page?.pageStart ?? 0;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -37,13 +49,48 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
   const returnPosition = useRef<{ id: string; top: number } | null>(null);
   const restorePosition = useRef(false);
   const panel = useRef<HTMLElement | null>(null);
+  const searchInput = useRef<HTMLInputElement | null>(null);
+  const focusSearch = useRef(false);
+  const focusPending = useRef(false);
   const focusPage = useRef(false);
 
+  function navigate(view: ChapterView, find = false) {
+    if (action.current) return;
+    request.current?.abort();
+    requested.current = view;
+    focusSearch.current = find;
+    focusPending.current = true;
+    restorePosition.current = false;
+    setExpanded(true); setNotice(''); setError(''); setRevision(value => value + 1);
+  }
+
+  useImperativeHandle(navigationRef, () => ({
+    locate(atMs) {
+      if (!audioAvailable || positionMs === null || action.current) return;
+      onLocate();
+      setInput('');
+      navigate({ after: 0, query: '', atMs });
+    },
+    find() {
+      if (action.current) return;
+      onLocate();
+      if (searchInput.current && panel.current) {
+        panel.current.scrollIntoView({ block: 'start' });
+        searchInput.current.focus({ preventScroll: true });
+      } else navigate({ after: pageStart, query: appliedQuery }, true);
+    },
+  }));
+
   useEffect(() => {
-    if (!expanded || !panel.current || !focusPage.current || (!page && !error)) return;
+    if (!expanded || !panel.current || !focusPage.current) return;
     focusPage.current = false;
-    panel.current.scrollIntoView({ block: 'start' });
-    panel.current.focus({ preventScroll: true });
+    const match = !error && page?.locatedChapterId
+      ? Array.from(list.current?.children ?? []).find(row => (row as HTMLElement).dataset.chapterId === page.locatedChapterId) as HTMLElement | undefined
+      : undefined;
+    const target = match ?? panel.current;
+    target.scrollIntoView({ block: match ? 'center' : 'start' });
+    (focusSearch.current && searchInput.current ? searchInput.current : target).focus({ preventScroll: true });
+    focusSearch.current = false;
   }, [page, expanded, error]);
 
   useEffect(() => {
@@ -54,37 +101,46 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
   }, [contextOpen, page]);
 
   useEffect(() => {
-    setPage(null); setPageStarts([0]); setAfter(null); setError(''); setNotice(''); setRequestId(null);
+    requested.current = { after: 0, query: '' }; unfilteredStart.current = 0;
+    setPage(null); setAppliedQuery(''); setInput(''); setError(''); setNotice(''); setRequestId(null);
   }, [mediaVersionId]);
 
   useEffect(() => {
     if (!expanded || contextOpen) return;
     const current = ++scope.current;
-    let showingRequestedPage = page !== null && pageStart === (after ?? 0);
+    let showingRequestedPage = page !== null && !focusPending.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       if (document.hidden || action.current) return;
       request.current?.abort(); const controller = new AbortController(); request.current = controller;
       setBusy(!showingRequestedPage);
       try {
+        const { after, query, atMs } = requested.current;
         const params = new URLSearchParams();
         if (page?.document?.id) params.set('documentId', page.document.id);
-        if (after !== null) params.set('after', String(after));
+        if (after > 0) params.set('after', String(after));
+        if (query) params.set('q', query);
+        if (atMs !== undefined) params.set('at', String(atMs));
         const result = await knowledgeApi<ChaptersPage>(`/api/media/${encodeURIComponent(mediaVersionId)}/chapters${params.size ? `?${params}` : ''}`, { signal: controller.signal });
         if (scope.current !== current || controller.signal.aborted || request.current !== controller) return;
-        if (result.mediaVersionId !== mediaVersionId || !Array.isArray(result.chapters)) throw new Error('章节响应无效，请重试。');
-        // A failed or superseded request must leave the visible page and its history intact.
-        const start = after ?? 0;
-        setPageStarts(starts => {
-          const currentStart = starts.at(-1) ?? 0;
-          if (start === currentStart) return starts;
-          return start < currentStart ? starts.slice(0, -1) : [...starts, start];
-        });
+        if (result.mediaVersionId !== mediaVersionId || !Array.isArray(result.chapters) ||
+          (page?.document && result.document?.id !== page.document.id) || !Number.isSafeInteger(result.pageStart)) {
+          throw new Error('章节响应无效，请重试。');
+        }
+        // Pin a locate to its resolved page. Polls must not repeat the jump as playback advances.
+        requested.current = { after: result.pageStart, query };
+        if (!query) unfilteredStart.current = result.pageStart;
+        setAppliedQuery(query);
+        if (atMs !== undefined && !result.locatedChapterId && result.document) setNotice('当前进度还没有对应的可播放章节。');
+        focusPage.current = focusPending.current; focusPending.current = false;
         showingRequestedPage = true;
         setPage(result); setError('');
         if (result.document?.status === 'complete' || result.document?.status === 'failed' || result.document?.status === 'cancelled') setRequestId(null);
       } catch (failure) {
-        if (scope.current === current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : '章节读取失败，请重试。');
+        if (scope.current === current && !controller.signal.aborted) {
+          focusPage.current = focusPending.current;
+          setError(failure instanceof Error ? failure.message : '章节读取失败，请重试。');
+        }
       } finally {
         if (request.current === controller) {
           request.current = null;
@@ -97,7 +153,7 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
     document.addEventListener('visibilitychange', visibility);
     void tick();
     return () => { ++scope.current; clearTimeout(timer); request.current?.abort(); request.current = null; document.removeEventListener('visibilitychange', visibility); };
-  }, [after, expanded, contextOpen, mediaVersionId, revision, page?.document?.id, page?.document?.status]);
+  }, [expanded, contextOpen, mediaVersionId, revision, page?.document?.id, page?.document?.status]);
 
   useEffect(() => () => { request.current?.abort(); action.current?.abort(); }, []);
 
@@ -108,7 +164,8 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
     try {
       const result = await knowledgeApi<ChaptersPage>(`/api/media/${encodeURIComponent(mediaVersionId)}/chapters`, { method: 'POST', body: input, signal: controller.signal });
       if (controller.signal.aborted || action.current !== controller) return;
-      setPage(result); setPageStarts([0]); setAfter(null); setExpanded(true); setNotice(input.action === 'cancel' ? '章节整理已停止。' : '章节任务已提交，完成后会自动更新。');
+      requested.current = { after: 0, query: '' }; unfilteredStart.current = 0;
+      setInput(''); setAppliedQuery(''); setPage(result); setExpanded(true); setNotice(input.action === 'cancel' ? '章节整理已停止。' : '章节任务已提交，完成后会自动更新。');
       setRevision(value => value + 1);
       if (result.document) setRequestId(null);
     } catch (failure) {
@@ -120,11 +177,10 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
   function generate(): void {
     const id = requestId ?? crypto.randomUUID(); setRequestId(id); void mutate({ action: 'generate', requestId: id });
   }
-  function goToPage(start: number | null | undefined): void {
-    if (start == null || !page?.document) return;
-    focusPage.current = true;
-    if (start === after) setRevision(value => value + 1);
-    else setAfter(start);
+  function search(value: string): void {
+    const query = value.trim();
+    setInput(query);
+    navigate({ after: query ? 0 : unfilteredStart.current, query });
   }
   function close(): void {
     action.current?.abort(); action.current = null; setBusy(false); setExpanded(false);
@@ -133,7 +189,7 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
     returnPosition.current = { id: chapter.id, top }; restorePosition.current = true; onViewChapter(chapter);
   }
   if (!expanded) {
-    return <div className="chapters-collapsed"><button type="button" onClick={() => { focusPage.current = true; setExpanded(true); }}>章节目录</button><span className="muted">跳转收听或查看分章文稿</span></div>;
+    return <div className="chapters-collapsed"><button type="button" onClick={() => navigate({ after: pageStart, query: appliedQuery })}>章节目录</button><span className="muted">按章号或标题查找</span></div>;
   }
   if (contextOpen) return null;
   const chapterDocument = page?.document ?? null;
@@ -142,11 +198,13 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
   const current = positionMs === null || !page || !available ? null :
     page.chapters.find(chapter => chapter.startMs <= positionMs && positionMs < chapter.endMs);
   const paged = page && (pageStart > 0 || page.nextAfter !== null);
-  const range = !page?.chapters.length ? '' : paged ? `第 ${pageStart + 1}–${pageStart + page.chapters.length} 章`
+  const range = appliedQuery ? `找到 ${page?.total ?? 0} 章` : !page?.chapters.length ? '' :
+    paged ? `第 ${pageStart + 1}–${pageStart + page.chapters.length} 章 · 共 ${page.total} 章`
     : `${chapterDocument?.status === 'complete' ? '共' : '已整理'} ${page.chapters.length} 章`;
   const navigation = paged ? <div className="transcript-navigation">
-    <button type="button" disabled={busy || pageStarts.length < 2} onClick={() => goToPage(pageStarts.at(-2))}>上一页章节</button>
-    <button type="button" disabled={busy || page.nextAfter === null} onClick={() => goToPage(page.nextAfter)}>下一页章节</button>
+    <button type="button" disabled={busy || !pageStart} onClick={() => navigate({ after: Math.max(0, pageStart - 40), query: appliedQuery })}>上一页章节</button>
+    {appliedQuery ? <span className="muted">{pageStart + 1}–{pageStart + page.chapters.length}</span> : null}
+    <button type="button" disabled={busy || page.nextAfter === null} onClick={() => navigate({ after: page.nextAfter!, query: appliedQuery })}>下一页章节</button>
   </div> : null;
   return <section ref={panel} className="chapters-panel" aria-label="章节目录" tabIndex={-1}>
     <div className="chapters-heading"><div><h2>章节目录{range ? <span>{range}</span> : null}</h2>
@@ -154,16 +212,24 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
       <button type="button" className="text-button" onClick={close}>收起章节</button></div>
     {error ? <div><p className="error" role="alert">{error}</p><button type="button" disabled={busy} onClick={() => setRevision(value => value + 1)}>重试读取章节</button></div> : null}{notice ? <p className="muted" role="status">{notice}</p> : null}
     {!page ? <p className="muted">正在读取章节状态…</p> : <>
+      {chapterDocument && (page.total > 0 || appliedQuery) ? <form className="chapter-search" role="search" aria-label="搜索章节"
+        onSubmit={event => { event.preventDefault(); search(input); }}>
+        <input ref={searchInput} type="search" maxLength={80} aria-label="章号或标题" placeholder="输入章号或标题" value={input}
+          onChange={event => setInput(event.target.value)} />
+        <button type="submit" disabled={busy || (!input.trim() && !appliedQuery)}>查找</button>
+        {appliedQuery ? <button type="button" className="text-button" onClick={() => search('')}>清除</button> : null}
+      </form> : null}
+      {appliedQuery ? <p className="muted chapter-results" role="status">{page.total ? `“${appliedQuery}” · 保留原章号` : `未找到“${appliedQuery}”，请换个章号或标题。`}</p> : null}
       {chapterDocument && chapterDocument.status !== 'complete' ? <div className="chapters-status"><span>{statusLabel(chapterDocument.status)} · {chapterDocument.completedBatches}/{chapterDocument.totalBatches} 批</span>{chapterDocument.status === 'running' || chapterDocument.status === 'queued' ? <span className="muted">已完成部分可以先查看</span> : null}</div> : null}
       {!chapterDocument && !page.canGenerate ? <p className="muted">整期文稿完成后才能整理章节；当前仍可按片段阅读。</p> : null}
       {page.canGenerate && !chapterDocument ? <button type="button" disabled={busy || !page.bridgeOnline} onClick={generate}>{page.bridgeOnline ? '生成章节' : '章节服务暂时离线'}</button> : null}
       {canRetry ? <div className="source-actions"><button type="button" disabled={busy || !page.bridgeOnline} onClick={() => { if (chapterDocument) void mutate({ action: 'retry', documentId: chapterDocument.id }); }}>{page.bridgeOnline ? '重试章节整理' : '章节服务暂时离线'}</button>{chapterDocument?.status === 'failed' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (chapterDocument) void mutate({ action: 'cancel', documentId: chapterDocument.id }); }}>停止</button> : null}</div> : null}
       {chapterDocument?.status === 'queued' || chapterDocument?.status === 'running' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (chapterDocument) void mutate({ action: 'cancel', documentId: chapterDocument.id }); }}>停止整理</button> : null}
       {navigation}
-      {page.chapters.length ? <ol ref={list} className="chapter-list" start={pageStart + 1}>{page.chapters.map((chapter, index) => {
+      {page.chapters.length ? <ol ref={list} className="chapter-list" start={pageStart + 1}>{page.chapters.map(chapter => {
         const playable = available && chapter.endMs > chapter.startMs;
-        return <li key={chapter.id} data-chapter-id={chapter.id} tabIndex={-1} className="chapter-item" aria-current={current === chapter ? 'time' : undefined}>
-          <div><span className="chapter-meta">第 {pageStart + index + 1} 章 · {time(chapter.startMs)}–{time(chapter.endMs)}{current === chapter ? <b>正在播放</b> : null}</span>
+        return <li key={chapter.id} value={chapter.number} data-chapter-id={chapter.id} tabIndex={-1} className="chapter-item" aria-current={current === chapter ? 'time' : undefined}>
+          <div><span className="chapter-meta">第 {chapter.number} 章 · {time(chapter.startMs)}–{time(chapter.endMs)}{current === chapter ? <b>{playing ? '正在播放' : '当前章'}</b> : null}</span>
             <strong>{chapter.title}</strong></div>
           <div className={playable ? 'source-actions' : 'source-actions chapter-read-only'} role="group" aria-label={chapter.title}>
             {playable ? <>
@@ -173,7 +239,7 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
             <button type="button" className="text-button" onClick={event => viewChapter(chapter, event.currentTarget.closest('li')!.getBoundingClientRect().top)}>查看文稿</button>
           </div>
         </li>;
-      })}</ol> : chapterDocument?.status === 'complete' ? <p className="muted">暂时没有可显示的章节。</p> : null}
+      })}</ol> : !appliedQuery && chapterDocument?.status === 'complete' ? <p className="muted">暂时没有可显示的章节。</p> : null}
       {page.chapters.length ? navigation : null}
     </>}
   </section>;

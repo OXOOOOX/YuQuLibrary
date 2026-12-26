@@ -1,6 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chapterBatches, resolveChapters, mergeChapters } from '../packages/domain/src/chapter-segments.ts';
+import { chapterBatches, chapterSlice, resolveChapters, mergeChapters } from '../packages/domain/src/chapter-segments.ts';
+
+test('chapter search uses original chapter numbers, including across pages of matching titles', () => {
+  const chapters = Array.from({ length: 101 }, (_, i) => ({
+    id: String(i + 1), title: i % 2 ? '沿江渡口' : '旧码头 Map   Ａ', startMs: i * 1000, endMs: (i + 1) * 1000
+  }));
+  const find = (q, after = 0) => chapterSlice(chapters, after, q, undefined, true);
+  for (const q of ['41', '第 41 章', '#041', '４１章']) {
+    const page = find(q);
+    assert.equal(page.total, 1); assert.equal(page.chapters[0].number, 41);
+    assert.equal(page.chapters[0].id, '41'); assert.equal(page.nextAfter, null);
+  }
+  assert.equal(find('map a').total, 51);
+  assert.equal(find('码头').nextAfter, 40);
+  const next = find('码头', 40);
+  assert.deepEqual([next.chapters[0].number, next.chapters.at(-1).number], [81, 101]);
+  assert.equal(next.nextAfter, null); assert.equal(find('0').total, 0);
+  assert.equal(find('第 999 章').total, 0); assert.equal(find('.*').total, 0);
+  assert.equal(find(' ').total, 101); assert.equal('number' in chapters[0], false);
+});
+
+test('chapter locate seeks the right page without inventing a playable interval for silence or unfinished text', () => {
+  const chapters = Array.from({ length: 89 }, (_, i) => ({ id: 'c' + i, title: '章', startMs: i * 1000, endMs: (i + 1) * 1000 }));
+  chapters[0].endMs = 0; chapters[41].endMs = 41000;
+  const locate = (ms, complete = true) => chapterSlice(chapters, 0, '', ms, complete);
+  assert.equal(locate(0).locatedChapterId, 'c1');
+  assert.equal(locate(39999).pageStart, 0);
+  assert.equal(locate(40000).pageStart, 40); assert.equal(locate(40000).locatedChapterId, 'c40');
+  assert.equal(locate(41999).locatedChapterId, 'c40');
+  assert.equal(locate(42000).locatedChapterId, 'c42');
+  assert.equal(locate(89000).locatedChapterId, 'c88'); assert.equal(locate(89000).pageStart, 80);
+  assert.equal(locate(89000, false).locatedChapterId, null);
+  assert.equal(chapterSlice([chapters[0]], 0, '', 0, true).locatedChapterId, null);
+});
 
 const source = [
   { id: 'real:0', startMs: 100, endMs: 1200, text: '开场。' },

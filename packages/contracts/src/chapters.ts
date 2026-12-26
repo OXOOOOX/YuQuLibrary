@@ -11,5 +11,8 @@ export interface ChapterDocument {
 }
 export interface ChaptersPage {
   mediaVersionId: string; audioAvailable: boolean; canGenerate: boolean; bridgeOnline: boolean;
-  document: ChapterDocument | null; chapters: Chapter[]; nextAfter: number | null;
+  document: ChapterDocument | null;
+  /** Numbers belong to the unfiltered document. Offsets and total refer to the current result set. */
+  chapters: Array<Chapter & { number: number }>;
+  pageStart: number; total: number; nextAfter: number | null; locatedChapterId: string | null;
 }

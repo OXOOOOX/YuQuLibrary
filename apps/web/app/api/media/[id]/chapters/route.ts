@@ -5,10 +5,12 @@ import { database } from '../../../../../lib/server.ts';
 export const runtime = 'nodejs';
 export function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   return api(async () => {
-    const query = new URL(request.url).searchParams, after = query.get('after');
+    const query = new URL(request.url).searchParams, after = query.get('after'), at = query.get('at');
     if (after !== null && !/^\d{1,4}$/.test(after)) throw invalid('章节页码无效。');
+    if (at !== null && !/^\d{1,8}$/.test(at)) throw invalid('章节定位时间无效。');
     return json(await chaptersPage(database(), await currentAccount(request), (await context.params).id,
-      query.get('documentId') ?? undefined, after === null ? 0 : Number(after)));
+      query.get('documentId') ?? undefined, after === null ? 0 : Number(after),
+      { query: query.get('q') ?? '', atMs: at === null ? undefined : Number(at) }));
   });
 }
 export function POST(request: Request, context: { params: Promise<{ id: string }> }) {

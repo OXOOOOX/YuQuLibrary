@@ -71,6 +71,9 @@ struct Index {
   private chapterTopOffset: number = 0;
   private focusChapterList: boolean = false;
   private restoreChapterScroll: boolean = false;
+  @State private chapterInput: string = '';
+  private chapterFocusId: string = '';
+  private chapterFocusTimer: number = 0;
   private summaryFocusScope: string = '';
   private summaryFocusEpoch: number = 0;
   private summaryFocusTimer: number = 0;
@@ -96,6 +99,7 @@ struct Index {
     this.pauseTranscriptFollow();
     this.contextFocusId = ''; this.restoreChapterScroll = false; this.restoreSearchScroll = false;
     if (!this.sentenceSearchOpen && (this.account.searchView || this.account.searchBusy)) account.clearSearch();
+    this.chapterFocusId = '';
     this.focusChapterList = chapters;
     if (this.account.chaptersOpen !== chapters) account.setChaptersOpen(chapters);
     if (this.account.summariesOpen !== summaries) account.setSummariesOpen(summaries);
@@ -205,9 +209,44 @@ struct Index {
     this.contextFocusId = chapter.startSegmentId; this.restoreChapterScroll = false; this.restoreSearchScroll = false;
     void AccountSync.getInstance().showContext(chapter.startMs, '', chapter.id);
   }
+  private canLocateChapter(): boolean {
+    return this.section === 'listen' && this.account.loggedIn && this.account.audioAvailable && !this.account.readingArchived &&
+      !!this.account.mediaVersionId && this.account.mediaVersionId !== 'fixture-pcm-v1' &&
+      (!this.account.readingMediaVersionId || this.account.readingMediaVersionId === this.account.mediaVersionId);
+  }
+  private locateCurrentChapter(): void {
+    this.getUIContext().getFocusController().clearFocus();
+    const account: AccountSync = AccountSync.getInstance();
+    this.pauseTranscriptFollow();
+    this.sentenceSearchOpen = false; this.contextFocusId = ''; this.restoreSearchScroll = false;
+    this.restoreChapterScroll = false; this.focusChapterList = false; this.chapterFocusId = ''; this.chapterInput = '';
+    if (this.account.searchView || this.account.searchBusy) account.clearSearch();
+    if (this.account.summariesOpen) account.setSummariesOpen(false);
+    if (!this.account.transcriptOpen) account.setTranscriptOpen(true);
+    account.locateCurrentChapter();
+  }
+  private searchChapters(value: string): void {
+    this.getUIContext().getFocusController().clearFocus();
+    this.chapterInput = value.trim(); this.chapterFocusId = ''; this.restoreChapterScroll = false;
+    this.focusChapterList = false;
+    this.readerScroller.scrollTo({ xOffset: 0, yOffset: Math.max(0, this.chapterTopOffset - 12), animation: false });
+    AccountSync.getInstance().searchChapters(this.chapterInput);
+  }
+  private alignChapter(id: string, area: Area): void {
+    if (this.chapterFocusId !== id) return;
+    const top: number = (this.readerScroller.offset()?.yOffset ?? 0) + Number(area.globalPosition.y) - this.scrollWindowY;
+    if (!Number.isFinite(top)) return;
+    if (this.chapterFocusTimer > 0) clearTimeout(this.chapterFocusTimer);
+    this.chapterFocusTimer = setTimeout(() => {
+      this.chapterFocusTimer = 0;
+      if (this.chapterFocusId !== id || !this.account.chaptersOpen || this.account.chapterContext !== null) return;
+      this.chapterFocusId = '';
+      this.readerScroller.scrollTo({ xOffset: 0, yOffset: Math.max(0, top - 12), animation: false });
+    }, 100);
+  }
   private chapterPlaying(chapter: Chapter): boolean {
     return this.readingPlayback(this.account) && this.account.chaptersPage?.audioAvailable === true &&
-      !this.account.stale && this.account.playing &&
+      !this.account.stale &&
       this.account.positionMs >= chapter.startMs && this.account.positionMs < chapter.endMs;
   }
   private chapterStatus(): string {
@@ -216,8 +255,13 @@ struct Index {
     const status: string = page.document.status;
     if (status === 'complete') {
       const start: number = this.account.chaptersPageStart;
+      const total: number = page.total ?? page.chapters.length;
+      if (this.account.chaptersQuery) {
+        if (!total) return '未找到匹配章节，请换个章号或标题。';
+        return total > 40 ? `找到 ${total} 章 · 第 ${start + 1}–${start + page.chapters.length} 条` : `找到 ${total} 章 · 保留原章号`;
+      }
       if (!page.chapters.length) return '暂时没有可显示的章节';
-      return start > 0 || page.nextAfter !== null ? `第 ${start + 1}–${start + page.chapters.length} 章` : `共 ${page.chapters.length} 章`;
+      return start > 0 || page.nextAfter !== null ? `第 ${start + 1}–${start + page.chapters.length} 章${page.total === undefined ? '' : ' · 共 ' + total + ' 章'}` : `共 ${total} 章`;
     }
     if (status === 'failed') return '整理失败，已完成的章节仍保留';
     if (status === 'cancelled') return '已停止，已完成的章节仍保留';
@@ -290,7 +334,7 @@ struct Index {
     void AccountSync.getInstance().playExcerpt(evidence.mediaVersionId, segment.startMs, end);
   }
   private turnChapters(next: boolean): void {
-    this.chapterScrollOffset = this.chapterTopOffset; this.restoreChapterScroll = true;
+    this.chapterFocusId = ''; this.chapterScrollOffset = this.chapterTopOffset; this.restoreChapterScroll = true;
     if (next) AccountSync.getInstance().nextChapters();
     else AccountSync.getInstance().previousChapters();
   }
@@ -346,6 +390,12 @@ struct Index {
         this.locatePausedSentence = false;
         this.sentenceSearchOpen = false;
       }
+      if (readingChanged || !state.loggedIn || !state.chaptersOpen) {
+        this.chapterFocusId = ''; this.chapterInput = state.chaptersQuery;
+      } else if (state.chapterLocateRevision !== this.account.chapterLocateRevision) {
+        this.chapterFocusId = state.chaptersPage?.locatedChapterId ?? '';
+        this.focusChapterList = !this.chapterFocusId;
+      } else if (state.chaptersQuery !== this.account.chaptersQuery && !state.chaptersQuery) this.chapterInput = '';
       if (state.selectedSegmentIds.length === 0) this.sentenceAnchor = '';
       if (this.summaryFocusScope.length > 0 && (!state.loggedIn || !state.transcriptOpen || !state.summariesOpen ||
         this.summaryFocusScope !== this.summaryTopicScope(state, state.summaryTopicIndex))) this.clearSummaryFocus();
@@ -377,6 +427,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.chapterFocusId = '';
+    if (this.chapterFocusTimer > 0) clearTimeout(this.chapterFocusTimer);
     this.pauseTranscriptFollow();
     this.sentenceTops.clear();
     this.clearSummaryFocus();
@@ -891,6 +943,10 @@ struct Index {
       if (this.account.loggedIn) {
         Row({ space: 8 }) {
           this.rememberMomentButton()
+          if (this.canLocateChapter() && (!this.account.transcriptOpen || this.account.transcriptJob === null ||
+            this.sentenceSearchOpen || !!this.account.searchView || this.account.summariesOpen)) {
+            this.locateChapterButton()
+          }
           if (this.account.momentFeedback.length > 0) Text(this.account.momentFeedback).fontSize(12)
             .fontColor($r('app.color.yuqu_muted')).layoutWeight(1)
         }.width('100%')
@@ -995,6 +1051,13 @@ struct Index {
   }
 
   @Builder
+  private locateChapterButton() {
+    Button('定位当前章').quietAction().fontSize(13).id('chapters-locate')
+      .enabled(!this.account.stale && !this.dragging && !this.account.chaptersBusy && !this.account.busy)
+      .onClick(() => { this.locateCurrentChapter(); })
+  }
+
+  @Builder
   private transcriptToolbar() {
     if (this.account.selectedSegmentIds.length > 0) {
       Row({ space: 6 }) {
@@ -1005,13 +1068,26 @@ struct Index {
           .onClick(() => { void AccountSync.getInstance().saveSelection(); })
         Button('取消').quietAction().id('selection-cancel').onClick(() => { AccountSync.getInstance().clearSelection(); })
       }.width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
-    } else if (this.readingPlayback(this.account) && !this.account.chaptersOpen && !this.account.summariesOpen &&
+    } else if ((this.readingPlayback(this.account) || this.account.chaptersOpen) && !this.account.summariesOpen &&
       !this.sentenceSearchOpen && !this.account.searchView) {
-      Row({ space: 8 }) {
-        Text(`${this.account.playing ? '播放至' : '停在'} ${this.formatTime(this.account.positionMs)}`).fontSize(14).layoutWeight(1)
-        Button(this.followTranscript ? '跟读中' : '跟随播放').quietAction().id('transcript-follow')
-          .accessibilityText(this.followTranscript ? '暂停文稿自动滚动' : '回到播放位置并跟读')
-          .onClick(() => { if (this.followTranscript) this.pauseTranscriptFollow(); else this.resumeTranscriptFollow(); })
+      Row({ space: 6 }) {
+        if (this.readingPlayback(this.account)) {
+          Text(`${this.account.playing ? '播放至' : '停在'} ${this.formatTime(this.account.positionMs)}`).fontSize(13).layoutWeight(1)
+        }
+        if (this.canLocateChapter()) this.locateChapterButton()
+        if (!this.account.chaptersOpen) {
+          Button(this.followTranscript ? '跟读中' : '跟随播放').quietAction().id('transcript-follow')
+            .accessibilityText(this.followTranscript ? '暂停文稿自动滚动' : '回到播放位置并跟读')
+            .onClick(() => { if (this.followTranscript) this.pauseTranscriptFollow(); else this.resumeTranscriptFollow(); })
+        } else if (this.account.chapterContext === null &&
+          ((this.account.chaptersPage?.chapters.length ?? 0) > 0 || !!this.account.chaptersQuery)) {
+          Button('查找章节').quietAction().fontSize(13).id('chapters-find-shortcut')
+            .onClick(() => {
+              this.chapterFocusId = ''; this.restoreChapterScroll = false;
+              this.readerScroller.scrollTo({ xOffset: 0, yOffset: Math.max(0, this.chapterTopOffset - 12), animation: false });
+              this.getUIContext().getFocusController().requestFocus('chapter-query');
+            })
+        }
       }.width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
     }
   }
@@ -1071,7 +1147,24 @@ struct Index {
           } else {
             if (this.account.chaptersPage === null && this.account.chaptersError.length === 0) Text('正在读取章节…').fontSize(13)
             if (this.account.chaptersPage !== null) {
+              if (this.account.chapterNotice.length > 0) {
+                Text(this.account.chapterNotice).fontSize(13).fontColor($r('app.color.yuqu_muted'))
+              }
               if (this.account.chaptersPage.document !== null) {
+                if (this.account.chaptersPage.chapters.length > 0 || this.account.chaptersQuery.length > 0) {
+                  Row({ space: 6 }) {
+                    TextInput({ text: this.chapterInput, placeholder: '输入章号或标题' }).id('chapter-query')
+                      .maxLength(80).layoutWeight(1).fontSize(14).enterKeyType(EnterKeyType.Search)
+                      .onChange((value: string) => { this.chapterInput = value; })
+                      .onSubmit(() => { this.searchChapters(this.chapterInput); })
+                    Button('查找').quietAction().id('chapter-find').fontSize(13)
+                      .enabled(!this.account.chaptersBusy && (!!this.chapterInput.trim() || !!this.account.chaptersQuery))
+                      .onClick(() => { this.searchChapters(this.chapterInput); })
+                    if (this.account.chaptersQuery.length > 0) {
+                      Button('清除').quietAction().id('chapter-clear').fontSize(13).onClick(() => { this.searchChapters(''); })
+                    }
+                  }.width('100%')
+                }
                 Text(this.account.chaptersPage.document.status === 'complete' ? this.chapterStatus() :
                   `${this.chapterStatus()} · ${this.account.chaptersPage.document.completedBatches}/${this.account.chaptersPage.document.totalBatches} 批`)
                   .id('chapters-status').fontSize(13).fontColor($r('app.color.yuqu_muted'))
@@ -1098,7 +1191,7 @@ struct Index {
               }
               ForEach(this.account.chaptersPage.chapters, (chapter: Chapter, index: number) => {
                 Column({ space: 6 }) {
-                  Text(`第 ${this.account.chaptersPageStart + index + 1} 章 · ${this.formatTime(chapter.startMs)}–${this.formatTime(chapter.endMs)}${this.chapterPlaying(chapter) ? '   正在播放' : ''}`)
+                  Text(`第 ${chapter.number ?? this.account.chaptersPageStart + index + 1} 章 · ${this.formatTime(chapter.startMs)}–${this.formatTime(chapter.endMs)}${this.chapterPlaying(chapter) ? (this.account.playing ? '   正在播放' : '   当前章') : ''}`)
                     .fontSize(12).fontColor(this.chapterPlaying(chapter) ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_muted'))
                   Text(chapter.title).fontSize(15).fontWeight(FontWeight.Medium).width('100%')
                   Row({ space: 6 }) {
@@ -1117,7 +1210,8 @@ struct Index {
                   }.width('100%')
                 }.width('100%').padding(10).borderRadius(10).alignItems(HorizontalAlign.Start)
                   .backgroundColor(this.chapterPlaying(chapter) ? $r('app.color.yuqu_accent_soft') : $r('app.color.yuqu_subtle'))
-              }, (chapter: Chapter) => `${chapter.id}:${chapter.title}:${chapter.endMs}`)
+                  .onAreaChange((_old: Area, area: Area) => { this.alignChapter(chapter.id, area); })
+              }, (chapter: Chapter) => `${chapter.id}:${chapter.number}:${chapter.title}:${chapter.endMs}:${this.account.chapterLocateRevision}`)
               if (this.account.chaptersCanPrevious || this.account.chaptersPage.nextAfter !== null) {
                 Row({ space: 8 }) {
                   Button('上一页章节').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chaptersBusy && this.account.chaptersCanPrevious)

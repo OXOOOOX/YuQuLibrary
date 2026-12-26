@@ -1,9 +1,9 @@
 'use client';
 
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type Ref } from 'react';
 import type { Chapter, TranscriptPage, TranscriptSegment, TranscriptSearchPage, TranscriptSelectionSource } from '@yuqu/contracts';
 import { knowledgeApi, time, type QuestionSelection } from './knowledge-ui';
-import { ChaptersPanel } from './chapters-panel';
+import { ChaptersPanel, type ChapterNavigation } from './chapters-panel';
 import { SummariesPanel } from './summaries-panel';
 import { TranscriptSentences } from './transcript-sentences';
 
@@ -19,7 +19,8 @@ function highlight(text: string, ranges: { start: number; end: number }[]): Reac
   result.push(text.slice(previous)); return result;
 }
 
-export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable, location, audioAvailable, playbackBusy, active, playing, ask, play, playFrom, saved }: {
+export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable, location, audioAvailable, playbackBusy, active, playing, ask, play, playFrom, saved, chapterNavigationRef }: {
+  chapterNavigationRef: Ref<ChapterNavigation>;
   mediaVersionId: string; positionMs: number; positionAvailable: boolean; location: { positionMs: number; nonce: number } | null;
   audioAvailable: boolean; playbackBusy: boolean; active: boolean; playing: boolean; ask: (selection: QuestionSelection) => void;
   playFrom: (mediaId: string, positionMs: number) => Promise<boolean>;
@@ -275,7 +276,8 @@ export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable,
     {error ? <p className="error" role="alert">{error}</p> : null}{notice ? <p className="muted" role="status">{notice}</p> : null}
     {job?.error ? <p className="error">{job.error}</p> : null}{job?.status === 'failed' ? <button disabled={busy} onClick={() => { void loadRef.current(true); }}>重试转写</button> : null}
     <ChaptersPanel mediaVersionId={mediaVersionId} audioAvailable={audioAvailable} contextOpen={chapterContext !== null}
-      positionMs={positionAvailable && playing ? positionMs : null}
+      positionMs={positionAvailable ? positionMs : null} playing={playing} navigationRef={chapterNavigationRef}
+      onLocate={() => { pauseFollow(); focusPending.current = false; setChapterContext(null); }}
       playbackBusy={playbackBusy} onPlayFrom={chapter => { pauseFollow(); void playFrom(mediaVersionId, chapter.startMs); }}
       onViewChapter={openChapter} onPlayChapter={chapter => { void play(mediaVersionId, chapter.startMs, chapter.endMs); }} />
     <SummariesPanel mediaVersionId={mediaVersionId} audioAvailable={audioAvailable} playbackBusy={playbackBusy} active={active}

@@ -1,4 +1,4 @@
-import type { Chapter, TranscriptSegment } from '@yuqu/contracts';
+import type { Chapter, ChaptersPage, TranscriptSegment } from '@yuqu/contracts';
 import { AppError } from './errors.ts';
 import { invalid, object } from './validation.ts';
 
@@ -56,4 +56,41 @@ export function mergeChapters(results: ResolvedChapters[]): Chapter[] {
     chapters.push(...current);
   }
   return chapters;
+}
+
+const PAGE_SIZE = 40;
+
+function normalizeTitle(text: string): string {
+  return text.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+
+/** Prefer a real interval. In a pause between chapters, keep the last audible chapter. */
+function locateChapter(chapters: Chapter[], atMs: number, complete: boolean): number {
+  let preceding = -1;
+  for (let i = 0; i < chapters.length; i++) {
+    const chapter = chapters[i];
+    if (chapter.endMs <= chapter.startMs) continue;
+    if (chapter.startMs <= atMs && atMs < chapter.endMs) return i;
+    if (chapter.startMs > atMs) return preceding < 0 ? i : preceding;
+    preceding = i;
+  }
+  return complete ? preceding : -1;
+}
+
+export function chapterSlice(chapters: Chapter[], after: number, query: string, atMs: number | undefined, complete: boolean):
+  Pick<ChaptersPage, 'chapters' | 'pageStart' | 'total' | 'nextAfter' | 'locatedChapterId'> {
+  const term = normalizeTitle(query);
+  const ordinal = /^(?:第\s*|#\s*)?(\d+)\s*章?$/u.exec(term);
+  const located = atMs === undefined ? -1 : locateChapter(chapters, atMs, complete);
+  const pageStart = located < 0 ? after : Math.floor(located / PAGE_SIZE) * PAGE_SIZE;
+  const rows: ChaptersPage['chapters'] = [];
+  let total = 0;
+  for (let i = 0; i < chapters.length; i++) {
+    const chapter = chapters[i];
+    if (term && (ordinal ? i + 1 !== Number(ordinal[1]) : !normalizeTitle(chapter.title).includes(term))) continue;
+    if (total >= pageStart && rows.length < PAGE_SIZE) rows.push({ ...chapter, number: i + 1 });
+    total++;
+  }
+  return { chapters: rows, pageStart, total, nextAfter: pageStart + rows.length < total ? pageStart + rows.length : null,
+    locatedChapterId: located < 0 ? null : chapters[located].id };
 }

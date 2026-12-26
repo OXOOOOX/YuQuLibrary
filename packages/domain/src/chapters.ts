@@ -6,7 +6,7 @@ import { requireSession } from './auth.ts';
 import { transaction } from './database.ts';
 import { authorizedMedia } from './library.ts';
 import { readSnapshot } from './knowledge.ts';
-import { chapterBatches, mergeChapters, resolveChapters, type ResolvedChapters } from './chapter-segments.ts';
+import { chapterBatches, chapterSlice, mergeChapters, resolveChapters, type ResolvedChapters } from './chapter-segments.ts';
 import { AppError } from './errors.ts';
 import { integer, invalid, object, uuid } from './validation.ts';
 import type { BridgeAccount } from './chat.ts';
@@ -22,7 +22,8 @@ function documentView(row: Row, batches: Row[]): ChapterDocument {
     completedBatches: batches.filter(batch => batch.status === 'complete').length, totalBatches: batches.length,
     createdAt: row.created_at.toISOString() };
 }
-async function pageFor(db: PoolClient, account: AccountSession, mediaId: string, documentId?: string, after = 0): Promise<ChaptersPage> {
+interface ChapterLookup { query?: string; atMs?: number }
+async function pageFor(db: PoolClient, account: AccountSession, mediaId: string, documentId?: string, after = 0, lookup: ChapterLookup = {}): Promise<ChaptersPage> {
   const media = await authorizedMedia(db, account, mediaId);
   const source = (await db.query('SELECT id,status,completed_ms FROM yuqu.transcript_jobs WHERE media_version_id=$1 AND user_id=$2', [mediaId, account.user.id])).rows[0];
   const online = (await db.query("SELECT 1 FROM yuqu.bridge_presence WHERE project_id=$1 AND last_seen>now()-interval '60 seconds' AND task_types ? $2", [process.env.YUQU_BRIDGE_PROJECT_ID || 'yuqu', CHAPTER_TASK_TYPE])).rowCount! > 0;
@@ -30,23 +31,26 @@ async function pageFor(db: PoolClient, account: AccountSession, mediaId: string,
   if (documentId && !row) throw new AppError(404, 'CHAPTER_NOT_FOUND', '章节记录不存在。');
   const result: ChaptersPage = { mediaVersionId: mediaId, audioAvailable: media.audio_available, bridgeOnline: online,
     canGenerate: source?.status === 'ready' && source.completed_ms === media.duration_ms && (!row || row.transcript_id !== source.id || row.through_ms !== source.completed_ms),
-    document: null, chapters: [], nextAfter: null };
+    document: null, chapters: [], pageStart: 0, total: 0, nextAfter: null, locatedChapterId: null };
   if (!row) return result;
   // Polling never loads the frozen transcript text; only bounded generated metadata is returned.
   const batches = (await db.query('SELECT status,result FROM yuqu.chapter_batches WHERE document_id=$1 ORDER BY batch_index', [row.id])).rows;
   result.document = documentView(row, batches);
   const completed: ResolvedChapters[] = [];
   for (const batch of batches) { if (batch.status !== 'complete') break; completed.push(batch.result); }
-  const chapters = mergeChapters(completed);
-  result.chapters = chapters.slice(after, after + 40);
-  result.nextAfter = after + result.chapters.length < chapters.length ? after + result.chapters.length : null;
-  return result;
+  const atMs = media.audio_available && lookup.atMs !== undefined && lookup.atMs <= result.document.snapshot.throughMs ? lookup.atMs : undefined;
+  return { ...result, ...chapterSlice(mergeChapters(completed), after, lookup.query ?? '', atMs, result.document.status === 'complete') };
 }
-export async function chaptersPage(pool: Pool, account: AccountSession, mediaId: string, documentId?: string, after = 0): Promise<ChaptersPage> {
+export async function chaptersPage(pool: Pool, account: AccountSession, mediaId: string, documentId?: string, after = 0, lookup: ChapterLookup = {}): Promise<ChaptersPage> {
   if (documentId) uuid(documentId);
   integer(after, 0, 4096);
   if (after && !documentId) throw invalid('继续查看章节时需要原章节记录。');
-  return transaction(pool, async db => { await requireSession(db, account); return pageFor(db, account, mediaId, documentId, after); });
+  if (lookup.query !== undefined && (typeof lookup.query !== 'string' || lookup.query.length > 80)) throw invalid('章节关键词最多 80 个字符。');
+  if (lookup.atMs !== undefined) {
+    integer(lookup.atMs, 0, 43_200_000);
+    if (after || lookup.query?.trim()) throw invalid('定位当前章时不能同时搜索或翻页。');
+  }
+  return transaction(pool, async db => { await requireSession(db, account); return pageFor(db, account, mediaId, documentId, after, lookup); });
 }
 
 export async function generateChapters(pool: Pool, account: AccountSession, mediaId: string, input: unknown): Promise<ChaptersPage> {

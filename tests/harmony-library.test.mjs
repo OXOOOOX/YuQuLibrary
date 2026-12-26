@@ -705,6 +705,46 @@ for(const retire of ['logout','reset']){
  checks.push('failed chapter turns preserve the visible numbering and allow a single retry in either direction');e.account.release();
 }
 {
+ const e=create();await signIn(e);
+ const item={...chapter('target'),number:41};
+ const page=(overrides={})=>chapterPage('fixture-pcm-v1',{pageStart:40,total:41,locatedChapterId:null,chapters:[item],...overrides});
+ const delayed=deferred();
+ installChapterApi(e,url=>{
+  const q=url.searchParams.get('q');
+  if(url.searchParams.has('at'))return page({locatedChapterId:item.id});
+  if(q==='迟到')return delayed.promise;
+  if(q==='未找到')return page({chapters:[],pageStart:0,total:0});
+  if(q==='旧响应')return chapterPage();
+  if(q)return page({pageStart:0,total:1});
+  return page();
+ });
+ e.account.setTranscriptOpen(true);await settle();
+ const before=e.calls.length;
+ const last=()=>new URL(e.requests.filter(r=>r.path.endsWith('/chapters')).at(-1).url).searchParams;
+ const view=()=>e.account.getSnapshot();
+ e.account.locateCurrentChapter();await settle();
+ assert.equal(last().get('at'),'12000');assert.equal(view().chaptersPageStart,40);
+ assert.equal(view().chaptersPage.locatedChapterId,'target');assert.equal(view().chaptersCanPrevious,true);
+ const revision=view().chapterLocateRevision;
+ await e.account.refreshChapters();
+ assert.equal(view().chapterLocateRevision,revision);assert.equal(last().has('at'),false);
+ assert.equal(last().get('after'),'40');assert.equal(last().get('documentId'),'doc-1');
+ e.account.searchChapters('  码头 & 货仓  ');await settle();
+ assert.equal(last().get('q'),'码头 & 货仓');assert.equal(view().chaptersPageStart,0);
+ assert.equal(view().chaptersPage.chapters[0].number,41);assert.equal(view().chaptersCanPrevious,false);
+ e.account.searchChapters('未找到');await settle();
+ assert.equal(view().chaptersPage.total,0);assert.equal(view().chaptersQuery,'未找到');
+ e.account.searchChapters('');await settle();assert.equal(last().get('after'),'40');assert.equal(last().has('q'),false);
+ e.account.searchChapters('旧响应');await settle();
+ assert.match(view().chaptersError,/无效/);assert.equal(view().chaptersPageStart,40);
+ e.account.searchChapters('迟到');await settle();
+ e.account.locateCurrentChapter();await settle();delayed.resolve(page({pageStart:0,total:1}));await settle();
+ assert.equal(view().chaptersQuery,'');assert.equal(view().chapterLocateRevision,revision+1);
+ assert.equal(view().chaptersError,'');assert.equal(view().chaptersPageStart,40);
+ assert.equal(e.calls.length,before);assert.equal(e.requests.some(r=>r.path.endsWith('/takeover')),false);
+ checks.push('locating a paused chapter, searching, clearing, polling and ignoring stale results never change playback');e.account.release();
+}
+{
  const e=create();await signIn(e);const pageData=chapterPage();installChapterApi(e,()=>pageData);const page=createPage(e);
  e.account.setTranscriptOpen(true);await settle();e.account.setChaptersOpen(true);await settle();const beforeCalls=e.calls.length;const item=pageData.chapters[0];
  page.openChapterContext(item);await settle();let state=e.account.getSnapshot();assert.equal(page.contextFocusId,item.startSegmentId);assert.equal(state.chapterContext.id,item.id);assert.deepEqual(clone(state.selectedSegmentIds),[]);assert.equal(e.calls.length,beforeCalls);assert.equal(state.transcriptSegments[0].id,'segment-fixture-pcm-v1');

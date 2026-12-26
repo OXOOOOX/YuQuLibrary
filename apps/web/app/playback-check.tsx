@@ -6,6 +6,7 @@ import { ConnectionProbe } from './connection-probe';
 import { RequestError, usePlaybackSession } from './use-playback-session';
 import { LibraryPanel } from './library-panel';
 import { TranscriptPanel } from './transcript-panel';
+import type { ChapterNavigation } from './chapters-panel';
 import { ChatPanel } from './chat-panel';
 import { SavedPanel } from './saved-panel';
 import { RememberMoment } from './remember-moment';
@@ -110,6 +111,7 @@ function EmailLogin({ session }: { session: PlaybackSession }) {
 
 export function PlaybackCheck() {
   const player = useRef<HTMLAudioElement>(null);
+  const chapterNavigation = useRef<ChapterNavigation | null>(null);
   const playerBar = useRef<HTMLElement>(null);
   useEffect(() => {
     const bar = playerBar.current;
@@ -225,9 +227,22 @@ export function PlaybackCheck() {
       {session.account && (session.cacheEnabled || session.cacheStatus) ? <div className="sync-status" role="status">
         {session.cacheStatus || '播放时缓存不超过 100 MiB 的音频，换集或关闭此页后释放。更大的音频需联网收听。'}
       </div> : null}
-      {session.account ? <RememberMoment key={session.account.session.id} capture={session.captureMoment}
-        available={!!session.snapshot && (session.own || !session.stale)} busy={session.busy}
-        onSaved={() => setSavedRevision(value => value + 1)} /> : null}
+      {session.account ? <div className="player-shortcuts">
+        <RememberMoment key={session.account.session.id} capture={session.captureMoment}
+          available={!!session.snapshot && (session.own || !session.stale)} busy={session.busy}
+          onSaved={() => setSavedRevision(value => value + 1)} />
+        {section === 'listen' && sameMedia && documentAudio && documentId && documentId !== 'fixture-pcm-v1' ?
+          <button type="button" disabled={!positionAvailable}
+            onClick={() => chapterNavigation.current?.locate(session.own && player.current ? Math.round(player.current.currentTime * 1000) : documentPosition)}>
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><circle cx="10" cy="10" r="6.5" /><circle cx="10" cy="10" r="1.8" fill="currentColor" /><path d="M10 0v4m0 12v4M0 10h4m12 0h4" /></svg>
+            定位当前章
+          </button> : null}
+        {section === 'listen' && documentId && documentId !== 'fixture-pcm-v1' ?
+          <button type="button" className="find-chapter" aria-label="查找章节" title="按章号或标题查找" onClick={() => chapterNavigation.current?.find()}>
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="m12.5 12.5 5.5 5.5" /></svg>
+            <span>查找章节</span>
+          </button> : null}
+      </div> : null}
       <div className="sync-status"><span role="status" data-testid="sync-status">{session.connection}{session.stale ? ' · 进度已过期，等待设备更新' : ''}</span>
         {session.account ? <button className="text-button" onClick={session.reconnect} disabled={session.busy}>重新连接</button> : null}
       </div>
@@ -258,7 +273,7 @@ export function PlaybackCheck() {
         <p className="muted">{sameMedia ? '文稿、搜索和对话不会中断播放。' : '独立阅读，不改变当前播放。可选择文稿片段或检索整期文稿提问。'}</p></div>
         {!sameMedia ? <button onClick={() => { setReader(null); setSelection(null); setLocation(null); }}>返回当前节目</button> : null}</section>
       <div hidden={section !== 'listen'}><TranscriptPanel key={`transcript:${session.account.session.id}:${documentId}`}
-        mediaVersionId={documentId} positionMs={documentPosition} positionAvailable={positionAvailable}
+        mediaVersionId={documentId} positionMs={documentPosition} positionAvailable={positionAvailable} chapterNavigationRef={chapterNavigation}
         location={location?.mediaVersionId === documentId ? location : null} audioAvailable={documentAudio} playbackBusy={session.busy || !session.snapshot}
         active={section === 'listen'} playing={view.playing} playFrom={session.playHere}
         play={session.replayCitation} saved={() => setSavedRevision(value => value + 1)} ask={value => {

@@ -10,7 +10,7 @@
 
 已上线网页与鸿蒙引用回听：展开原文保持播放不变，点击按钮才在当前设备从引用起点播放，草稿与原问题位置保留。真实生产鸿蒙引用 9.280 秒的起播事件已核对。首轮固定公开标注转写质量评测已完成，仍发现漏词、同音字及短重复，不能宣布准确率达标。见[本轮验证](docs/verification/citation-replay-signing.md)与[质量基线](docs/verification/asr-quality-baseline.md)。测试分发 Release `.app` 已构建，隐私页已上线，应用身份与测试资料草稿已在华为后台创建，尚未云签名、上传或发布；用户已建立仅含本人的外部测试群组，见[分发准备](docs/harmony-apptest-preparation.md)、[填报资料](docs/apptest-submission-materials.md)和[验证记录](docs/verification/apptest-preparation.md)。
 
-已完成转写登录自启动、崩溃恢复和资料容量管理：网页与鸿蒙均可“清理音频”保留文稿聊天，或确认后删除整期资料；支持独立阅读与提问，默认每账号 1 GiB 音频额度。真实生产样本从已保存的 30 秒自动续写完成，鸿蒙清理后问答、整期删除和文件回收均已验证。见[本轮验证](docs/verification/asr-service-storage.md)。
+已完成转写登录自启动、崩溃恢复和资料容量管理：网页与鸿蒙均可“清理音频”保留文稿聊天，或确认后删除整期资料；支持独立阅读与提问，默认每账号 5 GiB 音频额度。真实生产样本从已保存的 30 秒自动续写完成，鸿蒙清理后问答、整期删除和文件回收均已验证。见[本轮验证](docs/verification/asr-service-storage.md)。
 
 已上线 B 站 `b23.tv` 短链接解析，短长链接按视频和分 P 去重；鸿蒙导入状态自动刷新、AI 连续引用编号展开均已修复。正式服务和鸿蒙模拟器完成短链导入、自动转写及真实范围引用问答验证，见[本次验证](docs/verification/bilibili-short-links-citations.md)。
 

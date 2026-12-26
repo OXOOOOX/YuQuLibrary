@@ -11,7 +11,7 @@
 - 真实数据库测试用 `npm run test:integration`，仅可配置独立的 `_test` 数据库；该测试会重建其中的 `yuqu` schema，禁止指向开发或生产库。
 - 本地测试邮件通过 `npm run mail:inbox` 查看；`MAIL_MODE=local` 不发送真实邮件，生产模式禁止使用。
 - 音频下载需同时运行 `npm run worker:ingestion`；`MEDIA_STORAGE_DIR` 使用绝对路径且不可公开静态托管。导入链接必须通过公网地址校验和固定 IP 连接，不得为测试放行内网/代理 fake-IP。
-- 下载默认单集最多 100 MiB/4 小时、5 分钟总时限；RSS 最多 2 MiB/100 个候选。新样本验证应记录实际失败和重试，不绕过来源限制。
+- 下载默认单集最多 1 GiB/12 小时、30 分钟总时限；RSS 最多 2 MiB/100 个候选。新样本验证应记录实际失败和重试，不绕过来源限制。
 - 整期转写运行 `npm run worker:transcription`，先迁移数据库并配置四个 `YUQU_ASR_*` 绝对路径（含 FFmpeg）。下载完成原子入队，30 秒核心段带上下文，保存后 ACK，旧租约禁止提交；不得用伪时间戳或源站时长替代实际解析。
 - 本机接生产队列用 `npm run worker:transcription:remote`，独立 `.local/production/asr.env` 只需 ASR 专用凭据和模型/缓存路径，不配置生产数据库、SMTP 或 Bridge 凭据；开发和生产 Worker 共用模型锁，不可并行加载同一模型。
 - 生产本机转写使用 `npm run asr:service -- install-autostart/start/stop/status` 中对应的单个动作。Windows 计划任务在用户登录后运行；先检查现有托管状态，不并行启动直接 Worker。模型子进程登记和父管道握手必须先于加载；临时目录仅按有效归属标记回收，未知目录保留。

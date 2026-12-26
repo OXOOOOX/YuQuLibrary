@@ -675,6 +675,36 @@ for(const retire of ['logout','reset']){
  checks.push('chapter reads bind every page to one document snapshot and preserve next/previous cursors');e.account.release();
 }
 {
+ const e=create();await signIn(e);
+ const first=chapterPage('fixture-pcm-v1',{document:chapterDocument('doc-1'),chapters:[chapter('first')],nextAfter:40});
+ const second=chapterPage('fixture-pcm-v1',{document:chapterDocument('doc-1'),chapters:[chapter('second')],nextAfter:null});
+ let fail=false;
+ installChapterApi(e,url=>{
+  if(fail) throw new Error('翻页网络中断');
+  return url.searchParams.get('after')==='40'?second:first;
+ });
+ e.account.setTranscriptOpen(true);await settle();e.account.setChaptersOpen(true);await settle();
+ const verifyPage=(id,offset,back)=>{
+  const state=e.account.getSnapshot();
+  assert.equal(state.chaptersPage.chapters[0].id,id);
+  assert.equal(state.chaptersPageStart,offset);
+  assert.equal(state.chaptersCanPrevious,back);
+ };
+ fail=true;e.account.nextChapters();await settle();verifyPage('first',0,false);
+ assert.match(e.account.getSnapshot().chaptersError,/翻页网络中断/);
+ fail=false;e.account.nextChapters();await settle();verifyPage('second',40,true);
+ fail=true;e.account.previousChapters();await settle();verifyPage('second',40,true);
+ fail=false;await e.account.refreshChapters();verifyPage('first',0,false);
+ assert.equal(e.account.getSnapshot().chaptersError,'');
+ const pending=deferred();
+ installChapterApi(e,url=>url.searchParams.get('after')==='40'?second:pending.promise);
+ const background=e.account.refreshChapters();await settle();
+ assert.equal(e.account.getSnapshot().chaptersBusy,false);
+ e.account.nextChapters();await settle();verifyPage('second',40,true);
+ pending.resolve(first);await background;verifyPage('second',40,true);
+ checks.push('failed chapter turns preserve the visible numbering and allow a single retry in either direction');e.account.release();
+}
+{
  const e=create();await signIn(e);const pageData=chapterPage();installChapterApi(e,()=>pageData);const page=createPage(e);
  e.account.setTranscriptOpen(true);await settle();e.account.setChaptersOpen(true);await settle();const beforeCalls=e.calls.length;const item=pageData.chapters[0];
  page.openChapterContext(item);await settle();let state=e.account.getSnapshot();assert.equal(page.contextFocusId,item.startSegmentId);assert.equal(state.chapterContext.id,item.id);assert.deepEqual(clone(state.selectedSegmentIds),[]);assert.equal(e.calls.length,beforeCalls);assert.equal(state.transcriptSegments[0].id,'segment-fixture-pcm-v1');

@@ -184,6 +184,7 @@ export interface AccountViewState {
   chaptersPage: ChaptersPage | null;
   chaptersBusy: boolean;
   chaptersError: string;
+  chaptersPageStart: number;
   chaptersCanPrevious: boolean;
   chapterContext: Chapter | null;
   chapterContextRevision: number;
@@ -364,6 +365,7 @@ export class AccountSync {
   private chaptersError: string = '';
   private chaptersEpoch: number = 0;
   private chaptersAfter: number = 0;
+  private chaptersPageStart: number = 0;
   private chaptersPrevious: number[] = [];
   private chaptersRequestId: string = '';
   private lastChaptersRefresh: number = 0;
@@ -525,8 +527,9 @@ export class AccountSync {
       searchView: this.searchView, searchContextId: this.searchContextId,
       searchContextMs: this.searchContextMs, searchContextRevision: this.searchContextRevision,
       chaptersOpen: this.chaptersOpen, chaptersPage: this.chaptersPage,
-      chaptersBusy: this.chaptersBusy || this.chaptersMutation, chaptersError: this.chaptersError,
-      chaptersCanPrevious: this.chaptersPrevious.length > 0, chapterContext: this.chapterContext,
+      chaptersBusy: this.chapterControlsBusy(), chaptersError: this.chaptersError,
+      chaptersPageStart: this.chaptersPageStart, chaptersCanPrevious: this.chaptersPrevious.length > 0,
+      chapterContext: this.chapterContext,
       chapterContextRevision: this.chapterContextRevision,
       summariesOpen: this.summariesOpen, summariesPage: this.summariesPage,
       summariesBusy: this.summariesBusy || this.summariesMutation, summariesError: this.summariesError,
@@ -837,8 +840,13 @@ export class AccountSync {
   async playExcerpt(mediaId: string, startMs: number, endMs: number): Promise<void> {
     if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 || endMs <= startMs) return;
     if (this.busy || !this.profile || !this.snapshot || this.replayChanging) return;
-    if (this.getSnapshot().stale) { await this.refresh(); if (this.getSnapshot().stale) { this.error = '播放进度尚未确认，请稍后回听'; this.emit(); return; } }
+    if (this.getSnapshot().stale) await this.refresh();
     const state: AccountViewState = this.getSnapshot();
+    if (state.stale) {
+      this.error = !state.owner && state.audioAvailable && state.mediaVersionId.length > 0 ?
+        '播放进度尚未确认。请联网后点“在此设备播放”，再试一次。' : '播放进度尚未确认，请联网后重试。';
+      this.emit(); return;
+    }
     const previous: ReplayPoint = this.replayPoint ?? this.pendingReplayPoint ?? { mediaVersionId: state.mediaVersionId,
       positionMs: Math.round(state.positionMs), speed: state.speed, looping: state.looping, playing: state.playing,
       expectedGeneration: 0, expectedPlaybackSessionId: '', endMs: endMs };
@@ -1281,7 +1289,7 @@ export class AccountSync {
   private clearChapters(): void {
     this.chaptersEpoch++; this.chaptersOpen = false; this.chaptersPage = null;
     this.chaptersBusy = false; this.chaptersMutation = false; this.chaptersError = '';
-    this.chaptersAfter = 0; this.chaptersPrevious = []; this.chaptersRequestId = '';
+    this.chaptersAfter = 0; this.chaptersPageStart = 0; this.chaptersPrevious = []; this.chaptersRequestId = '';
     this.chapterContext = null; this.chapterContextRevision++; this.lastChaptersRefresh = 0;
   }
   setChaptersOpen(open: boolean): void {
@@ -1332,19 +1340,28 @@ export class AccountSync {
       const page: ChaptersPage = JSON.parse(JSON.stringify(reply)) as ChaptersPage;
       this.validateChapters(page, mediaId);
       if (documentId.length > 0 && page.document?.id !== documentId) throw new Error('章节记录已变化，请重新打开');
-      this.chaptersPage = page; this.chaptersError = '';
+      // Keep the current page number and back stack until the requested page is valid.
+      if (this.chaptersAfter > this.chaptersPageStart) this.chaptersPrevious.push(this.chaptersPageStart);
+      else if (this.chaptersAfter < this.chaptersPageStart) this.chaptersPrevious.pop();
+      this.chaptersPage = page; this.chaptersPageStart = this.chaptersAfter; this.chaptersError = '';
     } catch (error) {
       if (this.syncLive(lifecycle, syncEpoch) && epoch === this.chaptersEpoch && !this.readingRemoved(error as Error, mediaId)) this.chaptersError = (error as Error).message;
     } finally { if (epoch === this.chaptersEpoch) this.chaptersBusy = false; this.emit(); }
   }
+  private chapterControlsBusy(): boolean {
+    return this.chaptersMutation || (this.chaptersBusy && (this.chaptersPage === null || this.chaptersPageStart !== this.chaptersAfter));
+  }
+  private turnChapterPage(after: number): void {
+    if (this.chapterControlsBusy()) return;
+    // A user page turn supersedes a background refresh of the same page.
+    this.chaptersEpoch++; this.chaptersBusy = false; this.chaptersAfter = after;
+    void this.refreshChapters();
+  }
   nextChapters(): void {
-    if (this.chaptersBusy || this.chaptersMutation || this.chaptersPage?.nextAfter === null || this.chaptersPage === null) return;
-    this.chaptersPrevious.push(this.chaptersAfter); this.chaptersAfter = this.chaptersPage.nextAfter as number;
-    this.chaptersEpoch++; void this.refreshChapters();
+    if (this.chaptersPage !== null && this.chaptersPage.nextAfter !== null) this.turnChapterPage(this.chaptersPage.nextAfter);
   }
   previousChapters(): void {
-    if (this.chaptersBusy || this.chaptersMutation || this.chaptersPrevious.length === 0) return;
-    this.chaptersAfter = this.chaptersPrevious.pop() as number; this.chaptersEpoch++; void this.refreshChapters();
+    if (this.chaptersPrevious.length) this.turnChapterPage(this.chaptersPrevious[this.chaptersPrevious.length - 1]);
   }
   async chapterAction(action: string): Promise<void> {
     if (!this.profile || !this.foreground || !this.chaptersOpen || this.chaptersMutation || !['generate','retry','cancel'].includes(action)) return;
@@ -1360,7 +1377,7 @@ export class AccountSync {
       if (!this.syncLive(lifecycle, syncEpoch) || epoch !== this.chaptersEpoch || mediaId !== this.contentMediaId()) return;
       const page: ChaptersPage = JSON.parse(JSON.stringify(reply)) as ChaptersPage;
       this.validateChapters(page, mediaId); this.chaptersPage = page;
-      this.chaptersAfter = 0; this.chaptersPrevious = [];
+      this.chaptersAfter = 0; this.chaptersPageStart = 0; this.chaptersPrevious = [];
     } catch (error) {
       if (this.syncLive(lifecycle, syncEpoch) && epoch === this.chaptersEpoch && !this.readingRemoved(error as Error, mediaId)) this.chaptersError = (error as Error).message;
     } finally { if (epoch === this.chaptersEpoch) this.chaptersMutation = false; this.emit(); }

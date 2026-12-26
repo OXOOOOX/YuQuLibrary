@@ -110,6 +110,16 @@ function EmailLogin({ session }: { session: PlaybackSession }) {
 
 export function PlaybackCheck() {
   const player = useRef<HTMLAudioElement>(null);
+  const playerBar = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const bar = playerBar.current;
+    if (!bar) return;
+    const measure = () => bar.parentElement?.style.setProperty('--player-height', bar.offsetHeight + 'px');
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, []);
   const session = usePlaybackSession(player);
   const { view } = session;
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -179,7 +189,7 @@ export function PlaybackCheck() {
     {!session.account && !session.loading ? <EmailLogin session={session} /> : null}
     {session.account ? <nav className="section-tabs primary-nav" aria-label="主导航">{([['library', '资料库'], ['listen', '收听'], ['chat', '对话']] as const).map(([id, title]) =>
       <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => openSection(id)}>{title}</button>)}</nav> : null}
-    <section className="player persistent-player" aria-label="播放器">
+    <section ref={playerBar} className="player persistent-player" aria-label="播放器">
       <h1>{session.snapshot?.title || PLAYBACK_FIXTURE.title}</h1>
       <audio ref={player} src="/audio/playback-check.wav" preload="metadata" loop
         onLoadedMetadata={() => session.mediaChanged()} onTimeUpdate={() => session.mediaChanged()}
@@ -191,7 +201,7 @@ export function PlaybackCheck() {
       <input className="progress" type="range" min="0" max={view.duration} step="0.1" value={view.position}
         disabled={!session.canControl || session.busy} aria-label="播放进度" onChange={event => session.seek(Number(event.target.value))} />
       <div className="time"><span data-testid="playback-time">{formatTime(view.position)} / {formatTime(view.duration)}</span>
-        <span>{view.playing ? '正在播放' : '已暂停'} · {session.following ? '静音跟随' : '本机'}</span></div>
+        <span>{session.stale && session.following ? '播放状态待确认' : view.playing ? '正在播放' : '已暂停'} · {session.following ? '静音跟随' : '本机'}</span></div>
       <div className="controls" role="group" aria-label="播放控制">
         <button onClick={() => session.seek(view.position - 15)} disabled={!session.canControl || session.busy}
           aria-label="后退十五秒" title="后退 15 秒"><Skip15Icon /></button>

@@ -133,7 +133,7 @@ export function SavedPanel({ currentMediaId, refreshToken, enabled, playbackBusy
       <form className="note-form" onSubmit={event => { event.preventDefault(); void saveDraft(); }}><label className="field"><span>我的备注</span><textarea aria-label={`备注 ${draft.item.mediaTitle}`} value={draft.note} maxLength={4000} onChange={event => setDraft(current => current ? { ...current, note: event.target.value } : current)} disabled={mutation?.id === draft.item.id} rows={3} /></label>
         <div className="source-actions"><button type="submit" disabled={Boolean(mutation)}>保存备注</button><button type="button" className="text-button" disabled={Boolean(mutation)} onClick={cancelEdit}>取消</button></div></form>
       {mutationError?.id === draft.item.id ? <p className="error" role="alert">{mutationError.message}</p> : null}</div> : null}
-    {page ? <div className="transcript-navigation"><button disabled={busy || !previous.length} onClick={() => { setCursor(previous.at(-1) ?? null); setPrevious(previous.slice(0, -1)); }}>上一页</button>
+    {page && page.items.length > 0 && (previous.length > 0 || page.nextCursor) ? <div className="transcript-navigation"><button disabled={busy || !previous.length} onClick={() => { setCursor(previous.at(-1) ?? null); setPrevious(previous.slice(0, -1)); }}>上一页</button>
       <button disabled={busy || !page.nextCursor} onClick={() => { setPrevious([...previous, cursor]); setCursor(page.nextCursor); }}>下一页</button></div> : null}
   </section>;
 }

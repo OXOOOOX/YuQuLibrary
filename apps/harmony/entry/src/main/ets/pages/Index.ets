@@ -69,6 +69,7 @@ struct Index {
   private restoreSearchScroll: boolean = false;
   private chapterScrollOffset: number = 0;
   private chapterTopOffset: number = 0;
+  private focusChapterList: boolean = false;
   private restoreChapterScroll: boolean = false;
   private summaryFocusScope: string = '';
   private summaryFocusEpoch: number = 0;
@@ -95,6 +96,7 @@ struct Index {
     this.pauseTranscriptFollow();
     this.contextFocusId = ''; this.restoreChapterScroll = false; this.restoreSearchScroll = false;
     if (!this.sentenceSearchOpen && (this.account.searchView || this.account.searchBusy)) account.clearSearch();
+    this.focusChapterList = chapters;
     if (this.account.chaptersOpen !== chapters) account.setChaptersOpen(chapters);
     if (this.account.summariesOpen !== summaries) account.setSummariesOpen(summaries);
   }
@@ -203,9 +205,20 @@ struct Index {
     this.contextFocusId = chapter.startSegmentId; this.restoreChapterScroll = false; this.restoreSearchScroll = false;
     void AccountSync.getInstance().showContext(chapter.startMs, '', chapter.id);
   }
+  private chapterPlaying(chapter: Chapter): boolean {
+    return this.readingPlayback(this.account) && this.account.chaptersPage?.audioAvailable === true &&
+      !this.account.stale && this.account.playing &&
+      this.account.positionMs >= chapter.startMs && this.account.positionMs < chapter.endMs;
+  }
   private chapterStatus(): string {
-    const status: string = this.account.chaptersPage?.document?.status ?? '';
-    if (status === 'complete') return '章节已完成';
+    const page = this.account.chaptersPage;
+    if (!page || !page.document) return '';
+    const status: string = page.document.status;
+    if (status === 'complete') {
+      const start: number = this.account.chaptersPageStart;
+      if (!page.chapters.length) return '暂时没有可显示的章节';
+      return start > 0 || page.nextAfter !== null ? `第 ${start + 1}–${start + page.chapters.length} 章` : `共 ${page.chapters.length} 章`;
+    }
     if (status === 'failed') return '整理失败，已完成的章节仍保留';
     if (status === 'cancelled') return '已停止，已完成的章节仍保留';
     if (status === 'running') return '正在整理章节';
@@ -1030,7 +1043,7 @@ struct Index {
         Text(this.account.transcriptError).id('transcript-error').fontSize(13).fontColor($r('app.color.yuqu_danger'))
       }
       Row({ space: 6 }) {
-        Button(this.account.chaptersOpen ? '收起章节' : '章节').quietAction().id('chapters-toggle').layoutWeight(1)
+        Button(this.account.chaptersOpen ? '收起章节' : '章节目录').quietAction().playerAction(1).id('chapters-toggle')
           .onClick(() => { this.toggleTranscriptTool('chapters'); })
         Button(this.account.summariesOpen ? '收起总结' : '总结').quietAction().id('summaries-toggle').layoutWeight(1)
           .onClick(() => { this.toggleTranscriptTool('summaries'); })
@@ -1039,7 +1052,11 @@ struct Index {
       }.width('100%')
       if (this.account.chaptersOpen) {
         Column({ space: 10 }) {
-          Text('AI 按文稿整理章节。选择“从这里听”会继续播放后续章节。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
+          if (this.account.chapterContext === null) {
+            Text(!this.readingAudioAvailable() || this.account.chaptersPage?.audioAvailable === false ?
+              '音频已清理，仍可查看各章文稿。' : 'AI 按文稿分章。连播会接着听下一章，只听本章会在章末暂停。')
+              .fontSize(12).fontColor($r('app.color.yuqu_muted'))
+          }
           if (this.account.chaptersError.length > 0) {
             Text(this.account.chaptersError).id('chapters-error').fontSize(13).fontColor($r('app.color.yuqu_danger'))
             Button('重试读取章节').quietAction().enabled(!this.account.chaptersBusy).onClick(() => { void AccountSync.getInstance().refreshChapters(); })
@@ -1055,7 +1072,9 @@ struct Index {
             if (this.account.chaptersPage === null && this.account.chaptersError.length === 0) Text('正在读取章节…').fontSize(13)
             if (this.account.chaptersPage !== null) {
               if (this.account.chaptersPage.document !== null) {
-                Text(`${this.chapterStatus()} · ${this.account.chaptersPage.document.completedBatches}/${this.account.chaptersPage.document.totalBatches}`).id('chapters-status').fontSize(13)
+                Text(this.account.chaptersPage.document.status === 'complete' ? this.chapterStatus() :
+                  `${this.chapterStatus()} · ${this.account.chaptersPage.document.completedBatches}/${this.account.chaptersPage.document.totalBatches} 批`)
+                  .id('chapters-status').fontSize(13).fontColor($r('app.color.yuqu_muted'))
                 if (['queued','running'].includes(this.account.chaptersPage.document.status)) {
                   if (!this.account.chaptersPage.bridgeOnline) Text('章节生成服务暂未连接，任务会保留等待。').fontSize(12)
                   Button('停止整理章节').quietAction().enabled(!this.account.chaptersBusy).onClick(() => { void AccountSync.getInstance().chapterAction('cancel'); })
@@ -1077,19 +1096,27 @@ struct Index {
                     .onClick(() => { this.turnChapters(true); })
                 }.width('100%')
               }
-              ForEach(this.account.chaptersPage.chapters, (chapter: Chapter) => {
+              ForEach(this.account.chaptersPage.chapters, (chapter: Chapter, index: number) => {
                 Column({ space: 6 }) {
+                  Text(`第 ${this.account.chaptersPageStart + index + 1} 章 · ${this.formatTime(chapter.startMs)}–${this.formatTime(chapter.endMs)}${this.chapterPlaying(chapter) ? '   正在播放' : ''}`)
+                    .fontSize(12).fontColor(this.chapterPlaying(chapter) ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_muted'))
                   Text(chapter.title).fontSize(15).fontWeight(FontWeight.Medium).width('100%')
-                  Text(`${this.formatTime(chapter.startMs)}–${this.formatTime(chapter.endMs)}`).fontSize(12).fontColor($r('app.color.yuqu_muted'))
-                  Row({ space: 8 }) {
-                    Button('从这里听').quietAction().fontSize(12).layoutWeight(1)
-                      .enabled(!this.account.busy && chapter.endMs > chapter.startMs && !this.account.readingArchived && this.account.chaptersPage?.audioAvailable === true)
-                      .onClick(() => { void AccountSync.getInstance().takeover(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs); })
-                    Button(chapter.endMs > chapter.startMs ? '只听本章' : '无可播放时长').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.busy && chapter.endMs > chapter.startMs && !this.account.readingArchived && this.account.chaptersPage?.audioAvailable === true)
-                      .onClick(() => { void AccountSync.getInstance().playExcerpt(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs, chapter.endMs); })
-                    Button('查看文稿').quietAction().fontSize(12).layoutWeight(1).onClick(() => { this.openChapterContext(chapter); })
+                  Row({ space: 6 }) {
+                    if (this.readingAudioAvailable() && this.account.chaptersPage?.audioAvailable === true && chapter.endMs > chapter.startMs) {
+                      Button('从本章连播').quietAction().playerAction(1.18)
+                        .backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary'))
+                        .enabled(!this.account.busy)
+                        .onClick(() => { void AccountSync.getInstance().takeover(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs); })
+                      Button('只听本章').quietAction().playerAction(1).backgroundColor($r('app.color.yuqu_surface')).enabled(!this.account.busy)
+                        .onClick(() => { void AccountSync.getInstance().playExcerpt(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs, chapter.endMs); })
+                    } else if (chapter.endMs <= chapter.startMs) {
+                      Text('无可播放时长').fontSize(12).fontColor($r('app.color.yuqu_muted')).layoutWeight(1.5)
+                    }
+                    Button('查看文稿').quietAction().playerAction(1).backgroundColor(Color.Transparent)
+                      .fontColor($r('app.color.yuqu_accent_ink')).onClick(() => { this.openChapterContext(chapter); })
                   }.width('100%')
-                }.width('100%').padding(10).backgroundColor($r('app.color.yuqu_subtle')).borderRadius(8).alignItems(HorizontalAlign.Start)
+                }.width('100%').padding(10).borderRadius(10).alignItems(HorizontalAlign.Start)
+                  .backgroundColor(this.chapterPlaying(chapter) ? $r('app.color.yuqu_accent_soft') : $r('app.color.yuqu_subtle'))
               }, (chapter: Chapter) => `${chapter.id}:${chapter.title}:${chapter.endMs}`)
               if (this.account.chaptersCanPrevious || this.account.chaptersPage.nextAfter !== null) {
                 Row({ space: 8 }) {
@@ -1099,13 +1126,15 @@ struct Index {
                     .onClick(() => { this.turnChapters(true); })
                 }.width('100%')
               }
-              if (!this.account.chaptersPage.audioAvailable) Text('音频已清理，章节仍可阅读。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
             }
           }
         }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_oldArea: Area, area: Area) => {
           const top: number = (this.readerScroller.offset()?.yOffset ?? 0) + Number(area.globalPosition.y) - this.scrollWindowY;
           if (Number.isFinite(top)) this.chapterTopOffset = Math.max(0, top);
-          if (this.restoreChapterScroll && this.account.chapterContext === null) {
+          if (this.focusChapterList && (this.account.chaptersPage !== null || this.account.chaptersError.length > 0)) {
+            this.focusChapterList = false;
+            this.readerScroller.scrollTo({ xOffset: 0, yOffset: Math.max(0, this.chapterTopOffset - 56), animation: false });
+          } else if (this.restoreChapterScroll && this.account.chapterContext === null) {
             this.restoreChapterScroll = false;
             this.readerScroller.scrollTo({ xOffset: 0, yOffset: this.chapterScrollOffset, animation: false });
           }

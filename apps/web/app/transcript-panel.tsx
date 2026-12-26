@@ -43,6 +43,7 @@ export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable,
   const [following, setFollowing] = useState(true);
   const [locatePaused, setLocatePaused] = useState(false);
   const contextList = useRef<HTMLOListElement | null>(null);
+  const chapterHeading = useRef<HTMLDivElement | null>(null);
   const resultsList = useRef<HTMLOListElement | null>(null);
   const focusPending = useRef(false);
   const searchReturn = useRef<{ id: string; top: number } | null>(null);
@@ -99,7 +100,15 @@ export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable,
     if ((contextHit || chapterContext) && page && focusPending.current) {
       const targetId = contextHit?.id ?? chapterContext?.startSegmentId;
       const target = Array.from(contextList.current?.children ?? []).find(element => (element as HTMLElement).dataset.segmentId === targetId) as HTMLElement | undefined;
-      if (target && target.getClientRects().length) { focusPending.current = false; target.scrollIntoView({ block: 'center' }); target.focus({ preventScroll: true }); }
+      if (target && target.getClientRects().length) {
+        focusPending.current = false;
+        target.scrollIntoView({ block: 'center' });
+        if (chapterHeading.current) {
+          const gap = target.getBoundingClientRect().top - chapterHeading.current.getBoundingClientRect().bottom;
+          if (gap < 8) window.scrollBy(0, gap - 8);
+        }
+        target.focus({ preventScroll: true });
+      }
     } else if (!contextHit && search && restoreResult.current && searchReturn.current) {
       const saved = searchReturn.current;
       const target = Array.from(resultsList.current?.children ?? []).find(element => (element as HTMLElement).dataset.segmentId === saved.id) as HTMLElement | undefined;
@@ -266,13 +275,14 @@ export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable,
     {error ? <p className="error" role="alert">{error}</p> : null}{notice ? <p className="muted" role="status">{notice}</p> : null}
     {job?.error ? <p className="error">{job.error}</p> : null}{job?.status === 'failed' ? <button disabled={busy} onClick={() => { void loadRef.current(true); }}>重试转写</button> : null}
     <ChaptersPanel mediaVersionId={mediaVersionId} audioAvailable={audioAvailable} contextOpen={chapterContext !== null}
-      playbackBusy={playbackBusy} onPlayFrom={chapter => { void playSentence(chapter.startMs); }}
+      positionMs={positionAvailable && playing ? positionMs : null}
+      playbackBusy={playbackBusy} onPlayFrom={chapter => { pauseFollow(); void playFrom(mediaVersionId, chapter.startMs); }}
       onViewChapter={openChapter} onPlayChapter={chapter => { void play(mediaVersionId, chapter.startMs, chapter.endMs); }} />
     <SummariesPanel mediaVersionId={mediaVersionId} audioAvailable={audioAvailable} playbackBusy={playbackBusy} active={active}
       transcriptReady={job?.status === 'ready' && job.completedMs === job.durationMs} play={play} />
     {contextHit && search ? <div className="search-context-heading"><div><strong>查看 {time(contextHit.startMs)} 附近的上下文</strong><p className="muted">这里显示当前文稿，搜索结果与已固定的原文仍保留。</p></div><button onClick={returnToSearch}>返回搜索结果</button>
       {page && !busy && !error && !page.segments.some(segment => segment.id === contextHit.id) ? <p role="status">当前页未找到原命中片段，可返回搜索结果查看保存时的原文。</p> : null}</div> : null}
-    {chapterContext ? <div className="search-context-heading"><div><strong>查看章节：{chapterContext.title}</strong><p className="muted">已定位到章节起点，章节目录和原文范围保持不变。</p></div><button type="button" onClick={returnToChapters}>返回章节目录</button>
+    {chapterContext ? <div ref={chapterHeading} className="chapter-context-heading"><strong title={chapterContext.title}>{chapterContext.title}</strong><button type="button" onClick={returnToChapters}>返回章节目录</button>
       {page && !busy && !error && !page.segments.some(segment => segment.id === chapterContext.startSegmentId) ? <p role="status">当前页未找到章节起点，可稍后重试读取文稿。</p> : null}</div> : null}
     {search && !contextHit ? <section aria-label="文稿搜索结果"><p className="muted">“{search.query}” · 已显示 {search.results.length} 处 · 搜索范围截至 {time(search.snapshot.throughMs)}{search.partial ? '，转写仍在继续' : ''}</p>
       {!search.results.length ? <p className="muted">这部分文稿中没有找到关键词。</p> : <ol className="search-results" ref={resultsList}>{search.results.map(segment => {

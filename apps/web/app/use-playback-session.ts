@@ -587,7 +587,7 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
         if (!mounted.current || operationEpoch !== epoch.current) return;
         applySnapshot(fresh.snapshot);
         if (fresh.snapshot.state === 'playing' && Date.now() - Date.parse(fresh.snapshot.updatedAt) > 10000) {
-          setError('另一设备的进度尚未更新，请稍后再回听。'); return;
+          setError('另一设备的进度已过期。请先点“在此设备播放”，再试一次。'); return;
         }
       }
       const current = snapshotRef.current;

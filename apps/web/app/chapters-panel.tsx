@@ -11,6 +11,7 @@ function statusLabel(status: ChapterDocument['status']): string {
 export interface ChaptersPanelProps {
   mediaVersionId: string;
   audioAvailable: boolean;
+  positionMs: number | null;
   playbackBusy: boolean;
   onPlayFrom: (chapter: Chapter) => void;
   contextOpen: boolean;
@@ -18,11 +19,12 @@ export interface ChaptersPanelProps {
   onPlayChapter: (chapter: Chapter) => void;
 }
 
-export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, onPlayFrom, contextOpen, onViewChapter, onPlayChapter }: ChaptersPanelProps) {
+export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, playbackBusy, onPlayFrom, contextOpen, onViewChapter, onPlayChapter }: ChaptersPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [page, setPage] = useState<ChaptersPage | null>(null);
   const [after, setAfter] = useState<number | null>(null);
-  const [history, setHistory] = useState<number[]>([]);
+  const [pageStarts, setPageStarts] = useState([0]);
+  const pageStart = pageStarts.at(-1) ?? 0;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -38,8 +40,11 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, on
   const focusPage = useRef(false);
 
   useEffect(() => {
-    if (page && focusPage.current) { focusPage.current = false; panel.current?.scrollIntoView({ block: 'start' }); }
-  }, [page]);
+    if (!expanded || !panel.current || !focusPage.current || (!page && !error)) return;
+    focusPage.current = false;
+    panel.current.scrollIntoView({ block: 'start' });
+    panel.current.focus({ preventScroll: true });
+  }, [page, expanded, error]);
 
   useEffect(() => {
     if (contextOpen || !restorePosition.current || !returnPosition.current) return;
@@ -49,16 +54,18 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, on
   }, [contextOpen, page]);
 
   useEffect(() => {
-    setPage(null); setAfter(null); setHistory([]); setError(''); setNotice(''); setRequestId(null);
+    setPage(null); setPageStarts([0]); setAfter(null); setError(''); setNotice(''); setRequestId(null);
   }, [mediaVersionId]);
 
   useEffect(() => {
     if (!expanded || contextOpen) return;
     const current = ++scope.current;
+    let showingRequestedPage = page !== null && pageStart === (after ?? 0);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       if (document.hidden || action.current) return;
-      request.current?.abort(); const controller = new AbortController(); request.current = controller; setBusy(true);
+      request.current?.abort(); const controller = new AbortController(); request.current = controller;
+      setBusy(!showingRequestedPage);
       try {
         const params = new URLSearchParams();
         if (page?.document?.id) params.set('documentId', page.document.id);
@@ -66,13 +73,23 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, on
         const result = await knowledgeApi<ChaptersPage>(`/api/media/${encodeURIComponent(mediaVersionId)}/chapters${params.size ? `?${params}` : ''}`, { signal: controller.signal });
         if (scope.current !== current || controller.signal.aborted || request.current !== controller) return;
         if (result.mediaVersionId !== mediaVersionId || !Array.isArray(result.chapters)) throw new Error('章节响应无效，请重试。');
+        // A failed or superseded request must leave the visible page and its history intact.
+        const start = after ?? 0;
+        setPageStarts(starts => {
+          const currentStart = starts.at(-1) ?? 0;
+          if (start === currentStart) return starts;
+          return start < currentStart ? starts.slice(0, -1) : [...starts, start];
+        });
+        showingRequestedPage = true;
         setPage(result); setError('');
         if (result.document?.status === 'complete' || result.document?.status === 'failed' || result.document?.status === 'cancelled') setRequestId(null);
       } catch (failure) {
         if (scope.current === current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : '章节读取失败，请重试。');
       } finally {
-        if (request.current === controller) request.current = null;
-        if (scope.current === current && !action.current) setBusy(false);
+        if (request.current === controller) {
+          request.current = null;
+          if (scope.current === current && !action.current) setBusy(false);
+        }
       }
     };
     const tick = async () => { await load(); if (scope.current === current) timer = setTimeout(() => { void tick(); }, 5000); };
@@ -91,7 +108,7 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, on
     try {
       const result = await knowledgeApi<ChaptersPage>(`/api/media/${encodeURIComponent(mediaVersionId)}/chapters`, { method: 'POST', body: input, signal: controller.signal });
       if (controller.signal.aborted || action.current !== controller) return;
-      setPage(result); setAfter(null); setHistory([]); setExpanded(true); setNotice(input.action === 'cancel' ? '章节整理已停止。' : '章节任务已提交，完成后会自动更新。');
+      setPage(result); setPageStarts([0]); setAfter(null); setExpanded(true); setNotice(input.action === 'cancel' ? '章节整理已停止。' : '章节任务已提交，完成后会自动更新。');
       setRevision(value => value + 1);
       if (result.document) setRequestId(null);
     } catch (failure) {
@@ -103,15 +120,11 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, on
   function generate(): void {
     const id = requestId ?? crypto.randomUUID(); setRequestId(id); void mutate({ action: 'generate', requestId: id });
   }
-  function nextPage(): void {
-    if (!page?.nextAfter || !page.document) return;
+  function goToPage(start: number | null | undefined): void {
+    if (start == null || !page?.document) return;
     focusPage.current = true;
-    setHistory(values => [...values, after ?? 0]); setAfter(page.nextAfter);
-  }
-  function previousPage(): void {
-    if (!history.length) return;
-    focusPage.current = true;
-    setAfter(history.at(-1) ?? 0); setHistory(values => values.slice(0, -1));
+    if (start === after) setRevision(value => value + 1);
+    else setAfter(start);
   }
   function close(): void {
     action.current?.abort(); action.current = null; setBusy(false); setExpanded(false);
@@ -120,33 +133,48 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, playbackBusy, on
     returnPosition.current = { id: chapter.id, top }; restorePosition.current = true; onViewChapter(chapter);
   }
   if (!expanded) {
-    return <div className="chapters-collapsed"><button type="button" className="text-button" onClick={() => setExpanded(true)}>章节导航</button><span className="muted">按章节选择收听起点</span></div>;
+    return <div className="chapters-collapsed"><button type="button" onClick={() => { focusPage.current = true; setExpanded(true); }}>章节目录</button><span className="muted">跳转收听或查看分章文稿</span></div>;
   }
   if (contextOpen) return null;
   const chapterDocument = page?.document ?? null;
   const canRetry = chapterDocument?.status === 'failed' || chapterDocument?.status === 'cancelled';
-  return <section ref={panel} className="chapters-panel" aria-label="章节导航">
-    <div className="chapters-heading"><div><h2>章节导航</h2><p className="muted">AI 按文稿整理章节。选择“从这里听”会继续播放后续章节。</p></div><button type="button" className="text-button" onClick={close}>收起</button></div>
+  const available = audioAvailable && page?.audioAvailable !== false;
+  const current = positionMs === null || !page || !available ? null :
+    page.chapters.find(chapter => chapter.startMs <= positionMs && positionMs < chapter.endMs);
+  const paged = page && (pageStart > 0 || page.nextAfter !== null);
+  const range = !page?.chapters.length ? '' : paged ? `第 ${pageStart + 1}–${pageStart + page.chapters.length} 章`
+    : `${chapterDocument?.status === 'complete' ? '共' : '已整理'} ${page.chapters.length} 章`;
+  const navigation = paged ? <div className="transcript-navigation">
+    <button type="button" disabled={busy || pageStarts.length < 2} onClick={() => goToPage(pageStarts.at(-2))}>上一页章节</button>
+    <button type="button" disabled={busy || page.nextAfter === null} onClick={() => goToPage(page.nextAfter)}>下一页章节</button>
+  </div> : null;
+  return <section ref={panel} className="chapters-panel" aria-label="章节目录" tabIndex={-1}>
+    <div className="chapters-heading"><div><h2>章节目录{range ? <span>{range}</span> : null}</h2>
+      <p className="muted">{available ? 'AI 按文稿分章。连播会接着听下一章，只听本章会在章末暂停。' : '音频已清理，仍可查看各章文稿。'}</p></div>
+      <button type="button" className="text-button" onClick={close}>收起章节</button></div>
     {error ? <div><p className="error" role="alert">{error}</p><button type="button" disabled={busy} onClick={() => setRevision(value => value + 1)}>重试读取章节</button></div> : null}{notice ? <p className="muted" role="status">{notice}</p> : null}
     {!page ? <p className="muted">正在读取章节状态…</p> : <>
-      {chapterDocument ? <div className="chapters-status"><span>{statusLabel(chapterDocument.status)} · {chapterDocument.completedBatches}/{chapterDocument.totalBatches} 批</span>{chapterDocument.status === 'running' || chapterDocument.status === 'queued' ? <span className="muted">已完成部分可以先查看</span> : null}</div> : null}
+      {chapterDocument && chapterDocument.status !== 'complete' ? <div className="chapters-status"><span>{statusLabel(chapterDocument.status)} · {chapterDocument.completedBatches}/{chapterDocument.totalBatches} 批</span>{chapterDocument.status === 'running' || chapterDocument.status === 'queued' ? <span className="muted">已完成部分可以先查看</span> : null}</div> : null}
       {!chapterDocument && !page.canGenerate ? <p className="muted">整期文稿完成后才能整理章节；当前仍可按片段阅读。</p> : null}
       {page.canGenerate && !chapterDocument ? <button type="button" disabled={busy || !page.bridgeOnline} onClick={generate}>{page.bridgeOnline ? '生成章节' : '章节服务暂时离线'}</button> : null}
       {canRetry ? <div className="source-actions"><button type="button" disabled={busy || !page.bridgeOnline} onClick={() => { if (chapterDocument) void mutate({ action: 'retry', documentId: chapterDocument.id }); }}>{page.bridgeOnline ? '重试章节整理' : '章节服务暂时离线'}</button>{chapterDocument?.status === 'failed' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (chapterDocument) void mutate({ action: 'cancel', documentId: chapterDocument.id }); }}>停止</button> : null}</div> : null}
       {chapterDocument?.status === 'queued' || chapterDocument?.status === 'running' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (chapterDocument) void mutate({ action: 'cancel', documentId: chapterDocument.id }); }}>停止整理</button> : null}
-      {page.chapters.length ? <ol ref={list} className="chapter-list">{page.chapters.map(chapter => {
-        const available = audioAvailable && page.audioAvailable;
-        const disabled = !available || busy || playbackBusy || chapter.endMs <= chapter.startMs;
-        return <li key={chapter.id} data-chapter-id={chapter.id} tabIndex={-1} className="chapter-item">
-          <div><strong>{chapter.title}</strong><span className="muted">{time(chapter.startMs)}–{time(chapter.endMs)}</span></div>
-          <div className="source-actions">
-            <button type="button" disabled={disabled} onClick={() => onPlayFrom(chapter)}>从这里听</button>
-            <button type="button" className="text-button" disabled={disabled} onClick={() => onPlayChapter(chapter)}>{!available ? '音频已清理' : chapter.endMs > chapter.startMs ? '只听本章' : '无可播放时长'}</button>
+      {navigation}
+      {page.chapters.length ? <ol ref={list} className="chapter-list" start={pageStart + 1}>{page.chapters.map((chapter, index) => {
+        const playable = available && chapter.endMs > chapter.startMs;
+        return <li key={chapter.id} data-chapter-id={chapter.id} tabIndex={-1} className="chapter-item" aria-current={current === chapter ? 'time' : undefined}>
+          <div><span className="chapter-meta">第 {pageStart + index + 1} 章 · {time(chapter.startMs)}–{time(chapter.endMs)}{current === chapter ? <b>正在播放</b> : null}</span>
+            <strong>{chapter.title}</strong></div>
+          <div className={playable ? 'source-actions' : 'source-actions chapter-read-only'} role="group" aria-label={chapter.title}>
+            {playable ? <>
+              <button type="button" className="chapter-play" disabled={busy || playbackBusy} onClick={() => onPlayFrom(chapter)}>从本章连播</button>
+              <button type="button" disabled={busy || playbackBusy} onClick={() => onPlayChapter(chapter)}>只听本章</button>
+            </> : available ? <span className="muted">无可播放时长</span> : null}
             <button type="button" className="text-button" onClick={event => viewChapter(chapter, event.currentTarget.closest('li')!.getBoundingClientRect().top)}>查看文稿</button>
           </div>
         </li>;
       })}</ol> : chapterDocument?.status === 'complete' ? <p className="muted">暂时没有可显示的章节。</p> : null}
-      {page.document ? <div className="transcript-navigation"><button type="button" disabled={busy || !history.length} onClick={previousPage}>上一页</button><span className="muted">{page.nextAfter ? '还有更多章节' : '已到章节末尾'}</span><button type="button" disabled={busy || page.nextAfter === null} onClick={nextPage}>下一页</button></div> : null}
+      {page.chapters.length ? navigation : null}
     </>}
   </section>;
 }

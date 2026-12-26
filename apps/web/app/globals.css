@@ -88,7 +88,7 @@ summary { cursor: pointer; color: #595959; }
 .item-title { overflow-wrap: anywhere; line-height: 1.6; }
 .library-list button { flex-shrink: 0; }
 .library-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: end; }
-.item-manage { position: relative; font-size: 13px; }
+.item-manage { position: relative; padding: 0; border: none; font-size: 13px; }
 .item-manage > summary { padding: 8px; cursor: pointer; }
 .item-manage > div { display: grid; gap: 6px; }
 .storage-usage { display: grid; gap: 8px; font-size: 13px; }
@@ -200,6 +200,9 @@ summary { cursor: pointer; color: #595959; }
 .reading-heading { padding: 0; }
 .reading-heading p { margin: 6px 0 0; }
 .library-panel h2, .saved-panel h2 { font-size: 18px; margin: 0 0 14px; }
+.library-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.library-heading h2 { margin: 0; }
+.library-heading button, .library-actions > button { min-height: 44px; }
 .anchor-bar, .selection-bar, .return-point { padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); color: #365d7b; font-size: 12px; line-height: 1.8; }
 .anchor-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .quick-questions, .source-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -215,17 +218,40 @@ summary { cursor: pointer; color: #595959; }
 .search-context-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .search-context-heading p { margin: 6px 0; }
 .chapters-collapsed { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0; }
-.chapters-panel { display: grid; gap: 12px; padding: 14px 0 4px; border-top: 1px solid var(--border); }
+.chapters-panel { display: grid; gap: 10px; padding: 14px 0 4px; border-top: 1px solid var(--border); scroll-margin-top: var(--player-height); }
+.chapters-panel:focus:not(:focus-visible) { outline: none; }
+.chapters-collapsed button, .chapters-heading button, .chapters-panel .transcript-navigation button { min-height: 44px; }
+.chapter-context-heading { position: sticky; top: var(--player-height); z-index: 3; background: var(--page); border-bottom: 1px solid var(--border); display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 6px 0; }
+.chapter-context-heading strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chapter-context-heading button { min-height: 44px; padding-inline: 10px; font-size: 14px; color: #365d7b; }
+.chapter-context-heading p { grid-column: 1 / -1; }
 .chapters-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
 .chapters-heading h2 { font-size: 16px; margin: 0; }
-.chapters-heading p { margin: 5px 0 0; }
+.chapters-heading h2 span { margin-left: 10px; font-size: 13px; font-weight: normal; color: var(--muted); }
+.chapters-heading p { margin: 5px 0 0; font-size: 13px; line-height: 1.5; }
+.chapters-heading button { flex-shrink: 0; }
 .chapters-status { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 12px; border-radius: 10px; background: var(--accent-soft); color: #365d7b; font-size: 13px; }
 .chapter-list { list-style: none; padding: 0; margin: 0; display: grid; }
-.chapter-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.chapter-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 14px 10px; border-bottom: 1px solid var(--border); scroll-margin-block: var(--player-height) 72px; }
+.chapter-item[aria-current] { background: var(--accent-soft); box-shadow: inset 3px 0 var(--focus); }
+.chapter-meta { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.chapter-meta b { margin-left: 10px; color: #365d7b; }
 .chapter-item > div:first-child { display: grid; gap: 4px; min-width: 0; }
 .chapter-item strong { overflow-wrap: anywhere; line-height: 1.6; }
-.chapter-item .source-actions { justify-content: end; margin-top: 0; }
-@media (max-width: 480px) { .chapter-item { grid-template-columns: 1fr; gap: 6px; } .chapter-item .source-actions { justify-content: start; } }
+.chapter-item .source-actions { margin: 0; display: grid; grid-template-columns: 1.18fr 1fr 1fr; }
+.chapter-item .chapter-read-only { display: flex; justify-content: space-between; }
+.chapter-item .source-actions .text-button { color: #365d7b; }
+.chapter-item .source-actions button { font-size: 14px; min-height: 44px; padding: 8px 10px; }
+.chapter-play { color: white; background: var(--text); border-color: var(--text); }
+@media (max-width: 640px) {
+  .chapter-item { grid-template-columns: 1fr; gap: 9px; }
+  .chapter-item .source-actions button { padding-inline: 4px; }
+}
+@media (max-height: 660px) {
+  .persistent-player { position: static; }
+  .chapter-context-heading { top: 0; }
+  .chapter-item, .chapters-panel { scroll-margin-top: 0; }
+}
 .summaries-collapsed { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0; }
 .summaries-panel { display: grid; gap: 12px; padding: 14px 0 4px; border-top: 1px solid var(--border); }
 .summaries-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
@@ -250,7 +276,7 @@ summary { cursor: pointer; color: #595959; }
 .summary-evidence-item p { margin: 0; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 480px) { .summary-result-heading { align-items: start; flex-direction: column; gap: 4px; } .summary-evidence { padding: 8px; } }
 .transcript-segments .context-hit { border-inline-start: 3px solid var(--accent); background: var(--accent-soft); }
-.context-hit-label { display: block; color: var(--accent); font-weight: 600; margin-bottom: 4px; }
+.context-hit-label { display: block; color: #365d7b; font-weight: 600; margin-bottom: 4px; }
 .transcript-segments li:focus-visible, .search-results li:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .search-results { list-style: none; margin: 10px 0; padding: 0; }
 .search-results li { padding: 12px 0; border-bottom: 1px solid var(--border); }

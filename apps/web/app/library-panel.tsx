@@ -29,6 +29,7 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
   visible: boolean;
 }) {
   const open = visible;
+  const [adding, setAdding] = useState(false);
   const [url, setUrl] = useState('');
   const [title, setTitle] = useState('');
   const [items, setItems] = useState<LibraryItem[]>([]);
@@ -120,14 +121,18 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
   }
 
   return <section className="library-panel" aria-label="资料库与导入">
-    <h2>资料库与导入</h2>
+    <div className="library-heading">
+      <h2>我的资料</h2>
+      <button type="button" className={adding ? '' : 'primary'} aria-expanded={adding} aria-controls="library-import"
+        onClick={() => setAdding(value => !value)}>{adding ? '收起添加' : '添加节目'}</button>
+    </div>
     <div className="library-content">
       {usage ? <div className="storage-usage" aria-label="资料容量">
         <span>音频 {bytes(usage.usedBytes)} / {bytes(usage.limitBytes)} · 资料 {usage.itemCount}/{usage.itemLimit}</span>
         <meter min={0} max={usage.limitBytes} value={Math.min(usage.limitBytes, usage.usedBytes + usage.reservedBytes + usage.reclaimingBytes)} aria-label="容量占用" />
         {usage.reservedBytes || usage.reclaimingBytes ? <span className="muted">下载预留 {bytes(usage.reservedBytes)} · 待回收 {bytes(usage.reclaimingBytes)}</span> : null}
       </div> : null}
-      <form className="import-form" onSubmit={event => { void submit(event); }}>
+      <form id="library-import" className="import-form" hidden={!adding} onSubmit={event => { void submit(event); }}>
         <label className="field"><span>粘贴音频、播客 RSS、B 站或抖音链接</span>
           <input type="text" inputMode="url" aria-label="导入链接" required maxLength={2048} placeholder="https://…" value={url} disabled={busy}
             onChange={event => { setUrl(event.target.value); setPreview(null); setError(''); setNotice(''); }} /></label>
@@ -137,12 +142,12 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
       </form>
       {notice ? <p role="status" className="muted">{notice}</p> : null}
       {error ? <p role="alert" className="error">{error}</p> : null}
-      {preview ? <section aria-label="可导入内容"><h2>{preview.title || '内容列表'}</h2><ul className="library-list rss-list">
+      {adding && preview ? <section aria-label="可导入内容"><h2>{preview.title || '内容列表'}</h2><ul className="library-list rss-list">
         {preview.episodes.map((episode, index) => <li key={`${index}:${episode.url}`}><span className="item-title">{episode.title}</span>
           <button disabled={busy} onClick={() => { void importAudio(episode.url, preview.kind === 'audio' && title.trim() ? title.trim() : episode.title); }} aria-label={`导入 ${episode.title}`}>确认导入</button></li>)}
       </ul></section> : null}
-      <section aria-label="我的资料"><h2>我的资料</h2>
-        {loading && !items.length ? <p className="muted">正在读取资料…</p> : !items.length ? <p className="muted">导入完成的音频会出现在这里。</p> : <ul className="library-list">
+      <section aria-label="我的资料">
+        {loading && !items.length ? <p className="muted">正在读取资料…</p> : !items.length ? <p className="muted">点“添加节目”，粘贴音频、播客 RSS、B 站或抖音链接。</p> : <ul className="library-list">
           {items.map(item => <li key={item.mediaVersionId}><div className="item-copy"><span className="item-title">{item.title}</span>
             <span className="muted">{time(item.durationMs)} · {item.audioAvailable ? `音频可听 · ${bytes(item.byteSize)}` : '音频已清理，文稿保留'}{currentMediaId === item.mediaVersionId ? ' · 当前内容' : ''}</span>
             {item.transcript ? <span className="muted">{item.transcript.status === 'ready' ? '整期文稿已完成' : `文稿已到 ${time(item.transcript.completedMs)} · ${item.transcript.status === 'failed' ? '转写中断，可进入文稿重试' : '整期提问等待完成'}`}</span> : null}</div>

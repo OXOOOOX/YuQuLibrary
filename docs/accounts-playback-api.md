@@ -6,10 +6,13 @@
 
 | 方法与路径 | 请求 | 响应 |
 | --- | --- | --- |
-| POST `/api/auth/request-code` | `{ email }` | `{ challengeId, expiresIn:600, retryAfter:60, delivery }` |
+| POST `/api/auth/send-captcha` | `{ email }` | `{ captchaId, prompt, expiresIn:300 }` |
+| POST `/api/auth/request-code` | `{ email, captchaId, captchaAnswer }` | `{ challengeId, expiresIn:600, retryAfter:60, delivery }` |
 | POST `/api/auth/verify-code` | `{ email, challengeId, code, client, deviceName }` | `{ user, session }`；harmony 额外返回 `token` |
 | GET `/api/auth/me` | 设备鉴权 | `{ user:{id,email}, session:{id,client,deviceName,expiresAt} }` |
 | POST `/api/auth/logout` | `{}`，设备鉴权 | `{ ok:true }` |
+
+网页和新版鸿蒙先取题，再提交答案。已分发的鸿蒙 0.1.1、0.1.2 只发送 `{ email }`，指定 `Accept: application/json`，不携带 Origin、Referer、Cookie、Authorization 或 Fetch Metadata。仅此旧格式可直接申请邮件，且只能换取鸿蒙会话。携带任一答题字段时必须正常校验。请求格式不能证明设备身份，旧格式每邮箱每小时最多 3 次、全局每小时 30 次，仍计入共用的 60 秒冷却、每邮箱每小时 6 次和全局每小时 120 次额度。
 
 `client` 是 `web` 或 `harmony`，`delivery` 是 `local` 或 `smtp`。邮箱去除首尾空格并统一小写。验证码只保存绑定邮箱和 challengeId 的 HMAC，发送成功后才允许验证；失败次数、单次消费和创建账号/会话在数据库中处理。发信在事务外完成。
 

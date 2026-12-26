@@ -2,10 +2,15 @@ import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { requestCode, requestSendCaptcha } from '../packages/domain/src/auth.ts';
+import { POST as send } from '../apps/web/app/api/auth/request-code/route.ts';
+import { POST as verify } from '../apps/web/app/api/auth/verify-code/route.ts';
 
 const url = process.env.YUQU_TEST_DATABASE_URL || '';
 const pool = url ? new pg.Pool({ connectionString: url, max: 8 }) : null;
@@ -34,7 +39,11 @@ afterEach(async () => {
   trackedEmails.clear();
 });
 
-after(async () => { await pool?.end(); });
+after(async () => {
+  await pool?.end();
+  await globalThis.yuquPool?.end();
+  delete globalThis.yuquPool;
+});
 
 function email(label = 'case') {
   const value = `send-captcha-${label}-${randomUUID()}@example.test`;
@@ -74,6 +83,75 @@ async function insertCaptchas(rows) {
   }).join(',');
   await pool.query(`INSERT INTO yuqu.send_captchas(id,email,created_at,answer_hash) VALUES ${values}`, params);
 }
+
+integration('legacy Harmony JSON can log in only as Harmony; browser and incomplete requests still need a captcha', async t => {
+  const outbox = await mkdtemp(join(tmpdir(), 'yuqu-legacy-mail-'));
+  const origin = 'http://127.0.0.1:3000';
+  const settings = { DATABASE_URL: url, YUQU_AUTH_SECRET: secret, YUQU_ORIGIN: origin,
+    MAIL_MODE: 'local', MAIL_OUTBOX_DIR: outbox, NODE_ENV: 'test' };
+  const previous = { ...process.env };
+  t.after(async () => {
+    for (const key of Object.keys(settings)) {
+      if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+    }
+    await rm(outbox, { recursive: true, force: true });
+  });
+  Object.assign(process.env, settings);
+  const address = email('legacy');
+  const post = (path, body, headers = {}) => new Request(origin + '/api/auth/' + path, {
+    method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body)
+  });
+  const issue = (fields = {}, headers) => send(post('request-code', { email: address, ...fields }, headers));
+  for (const headers of [{ origin }, { 'Sec-Fetch-Site': 'same-origin' }, { referer: origin },
+    { cookie: 'test=1' }, { authorization: 'invalid' }, { Accept: '*/*' }]) {
+    assert.equal((await (await issue({}, headers)).json()).error.code, 'CAPTCHA_REQUIRED');
+  }
+  assert.equal((await issue({}, { origin: 'https://other.example' })).status, 403);
+  for (const fields of [{ captchaAnswer: '2' }, { captchaId: null }, { captchaId: '', captchaAnswer: '' }, { client: 'harmony' }]) {
+    assert.equal((await (await issue(fields)).json()).error.code, 'CAPTCHA_REQUIRED');
+  }
+  assert.equal(await countRows('login_challenges', address), 0);
+  const response = await issue();
+  assert.equal(response.status, 200);
+  const { challengeId, delivery, expiresIn, retryAfter } = await response.json();
+  assert.equal(delivery, 'local');
+  assert.equal(expiresIn, 600);
+  assert.equal(retryAfter, 60);
+  const { code } = JSON.parse(await readFile(join(outbox, challengeId + '.json'), 'utf8'));
+  const login = { email: address, challengeId, code, client: 'harmony', deviceName: '鸿蒙手机' };
+  const web = await verify(post('verify-code', { ...login, client: 'web' }, { origin }));
+  assert.equal(web.status, 401);
+  assert.equal(web.headers.has('set-cookie'), false);
+  const native = await verify(post('verify-code', login));
+  assert.equal(native.status, 200);
+  assert.equal(native.headers.has('set-cookie'), false);
+  assert.equal((await native.json()).session.client, 'harmony');
+  assert.equal((await verify(post('verify-code', login))).status, 401);
+  assert.equal((await issue()).status, 429);
+});
+
+integration('legacy mail has a smaller shared budget and never accepts an incorrect native answer', async () => {
+  const address = email('legacy-limit'), messages = [];
+  const issue = input => requestCode(pool, secret, input, delivering(messages), 'native');
+  const challenge = await requestSendCaptcha(pool, secret, { email: address });
+  await assert.rejects(issue({ email: address, captchaId: challenge.captchaId, captchaAnswer: '99' }), fail('INVALID_CAPTCHA'));
+  assert.equal(messages.length, 0);
+  for (let i = 0; i < 3; i++) {
+    await issue({ email: address });
+    await pool.query("UPDATE yuqu.login_challenges SET created_at=now()-interval '2 minutes' WHERE email=$1", [address]);
+  }
+  await assert.rejects(issue({ email: address }), fail('RATE_LIMITED'));
+  const other = email('legacy-global');
+  await pool.query(`INSERT INTO yuqu.login_challenges(id,email,code_hash,status,legacy_harmony,created_at)
+    SELECT gen_random_uuid(), $1, 'unused', 'failed', true, now()-interval '2 minutes' FROM generate_series(1,27)`, [other]);
+  await assert.rejects(issue({ email: email('over-global') }), fail('RATE_LIMITED'));
+  const next = await requestSendCaptcha(pool, secret, { email: address });
+  await issue(captchaInput(next, address));
+  assert.equal(messages.length, 4);
+  assert.equal((await pool.query('SELECT legacy_harmony FROM yuqu.login_challenges WHERE id=$1',
+    [messages.at(-1).challengeId])).rows[0].legacy_harmony, false);
+});
 
 integration('requires a simple captcha and stores only its HMAC answer', async () => {
   const address = email('required');

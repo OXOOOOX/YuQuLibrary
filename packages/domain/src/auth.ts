@@ -11,10 +11,13 @@ export type DeliverCode = (message: { email: string; challengeId: string; code: 
 export const tokenDigest = (token: string) => createHash('sha256').update(token).digest('hex');
 const codeDigest = (secret: string, email: string, id: string, code: string) => createHmac('sha256', secret).update(JSON.stringify([email, id, code])).digest('hex');
 
-export async function requestCode(pool: Pool, secret: string, input: unknown, deliver: DeliverCode) {
+export async function requestCode(pool: Pool, secret: string, input: unknown, deliver: DeliverCode,
+  format: 'standard' | 'native' = 'standard') {
   const value = object(input);
   const email = emailAddress(value.email);
-  await consumeSendCaptcha(pool, secret, email, value);
+  // Never downgrade a partial, empty or invalid answer to the old email-only protocol.
+  const legacy = format === 'native' && Object.keys(value).length === 1 && Object.hasOwn(value, 'email');
+  if (!legacy) await consumeSendCaptcha(pool, secret, email, value);
   const id = randomUUID();
   const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
   await transaction(pool, async db => {
@@ -23,13 +26,17 @@ export async function requestCode(pool: Pool, secret: string, input: unknown, de
     await db.query('SELECT pg_advisory_xact_lock(5173802)');
     const { rows } = await db.query(`SELECT count(*)::int AS total,
       count(*) FILTER (WHERE email=$1)::int AS per_email,
+      count(*) FILTER (WHERE legacy_harmony)::int AS legacy_total,
+      count(*) FILTER (WHERE legacy_harmony AND email=$1)::int AS legacy_email,
       count(*) FILTER (WHERE email=$1 AND created_at > now()-interval '60 seconds')::int AS recent
       FROM yuqu.login_challenges WHERE created_at > now()-interval '1 hour'`, [email]);
-    if (rows[0].recent > 0 || rows[0].per_email >= 6 || rows[0].total >= 120) {
+    if (rows[0].recent > 0 || rows[0].per_email >= 6 || rows[0].total >= 120 ||
+        (legacy && (rows[0].legacy_email >= 3 || rows[0].legacy_total >= 30))) {
       throw new AppError(429, 'RATE_LIMITED', '发送过于频繁，请稍后再试。', undefined, rows[0].recent > 0 ? 60 : 3600);
     }
     await db.query("UPDATE yuqu.login_challenges SET status='failed' WHERE email=$1 AND status IN ('pending','sent')", [email]);
-    await db.query("INSERT INTO yuqu.login_challenges(id,email,code_hash,status) VALUES($1,$2,$3,'pending')", [id, email, codeDigest(secret, email, id, code)]);
+    await db.query("INSERT INTO yuqu.login_challenges(id,email,code_hash,status,legacy_harmony) VALUES($1,$2,$3,'pending',$4)",
+      [id, email, codeDigest(secret, email, id, code), legacy]);
   });
   let delivery: 'local' | 'smtp';
   try { delivery = await deliver({ email, challengeId: id, code }); }
@@ -55,7 +62,8 @@ export async function verifyCode(pool: Pool, secret: string, input: unknown): Pr
   const result = await transaction<(AccountSession & { token: string }) | null>(pool, async db => {
     const { rows } = await db.query('SELECT *, expires_at>now() AS valid FROM yuqu.login_challenges WHERE id=$1 FOR UPDATE', [id]);
     const challenge = rows[0];
-    if (!challenge || challenge.email !== email || challenge.status !== 'sent' || !challenge.valid || challenge.attempts >= 5) return null;
+    if (!challenge || challenge.email !== email || challenge.status !== 'sent' || !challenge.valid || challenge.attempts >= 5 ||
+        (challenge.legacy_harmony && client !== 'harmony')) return null;
     if (!timingSafeEqual(Buffer.from(challenge.code_hash, 'hex'), Buffer.from(digest, 'hex'))) {
       // Return a value, not an exception: failed attempts must COMMIT.
       await db.query('UPDATE yuqu.login_challenges SET attempts=attempts+1 WHERE id=$1', [id]);

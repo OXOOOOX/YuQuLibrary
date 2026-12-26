@@ -8,3 +8,6 @@ CREATE TABLE yuqu.send_captchas (
 );
 CREATE INDEX send_captchas_email_created ON yuqu.send_captchas (email, created_at DESC);
 CREATE INDEX send_captchas_created ON yuqu.send_captchas (created_at);
+
+-- Pre-upgrade challenges retain the normal verification rules.
+ALTER TABLE yuqu.login_challenges ADD COLUMN legacy_harmony boolean NOT NULL DEFAULT false;

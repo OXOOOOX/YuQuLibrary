@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { LibraryItem, StorageUsage } from '@yuqu/contracts';
+import { time } from './knowledge-ui';
 
 interface ImportJob {
   id: string; title: string; sourceUrl: string; status: 'queued' | 'downloading' | 'ready' | 'failed';
@@ -19,7 +20,6 @@ async function api<T>(path: string, signal: AbortSignal, body?: unknown): Promis
   return value as T;
 }
 const readable = (error: unknown) => error instanceof Error && error.name !== 'AbortError' ? error.message : '请求未完成，请稍后重试。';
-const minutes = (durationMs: number) => `${Math.floor(durationMs / 60000)}:${Math.floor(durationMs / 1000 % 60).toString().padStart(2, '0')}`;
 const bytes = (value: number) => value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(2)} GiB` : `${(value / 1024 ** 2).toFixed(1)} MiB`;
 
 /** Mounted with the authenticated session id as its React key. */
@@ -144,8 +144,8 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
       <section aria-label="我的资料"><h2>我的资料</h2>
         {loading && !items.length ? <p className="muted">正在读取资料…</p> : !items.length ? <p className="muted">导入完成的音频会出现在这里。</p> : <ul className="library-list">
           {items.map(item => <li key={item.mediaVersionId}><div className="item-copy"><span className="item-title">{item.title}</span>
-            <span className="muted">{minutes(item.durationMs)} · {item.audioAvailable ? `音频可听 · ${bytes(item.byteSize)}` : '音频已清理，文稿保留'}{currentMediaId === item.mediaVersionId ? ' · 当前内容' : ''}</span>
-            {item.transcript ? <span className="muted">{item.transcript.status === 'ready' ? '整期文稿已完成' : `文稿已到 ${minutes(item.transcript.completedMs)} · ${item.transcript.status === 'failed' ? '转写中断，可进入文稿重试' : '整期提问等待完成'}`}</span> : null}</div>
+            <span className="muted">{time(item.durationMs)} · {item.audioAvailable ? `音频可听 · ${bytes(item.byteSize)}` : '音频已清理，文稿保留'}{currentMediaId === item.mediaVersionId ? ' · 当前内容' : ''}</span>
+            {item.transcript ? <span className="muted">{item.transcript.status === 'ready' ? '整期文稿已完成' : `文稿已到 ${time(item.transcript.completedMs)} · ${item.transcript.status === 'failed' ? '转写中断，可进入文稿重试' : '整期提问等待完成'}`}</span> : null}</div>
             <div className="library-actions">
               {item.audioAvailable ? <button disabled={playbackBusy || busy} onClick={() => { void play(item.mediaVersionId); }} aria-label={`播放 ${item.title}`}>播放</button> : null}
               <button disabled={busy} onClick={() => read(item)} aria-label={`查看文稿 ${item.title}`}>查看文稿</button>

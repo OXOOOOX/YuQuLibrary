@@ -29,7 +29,7 @@ export interface SearchPage {
   results: SearchResult[]; nextCursor: string | null; partial: boolean;
 }
 export interface SavedSource {
-  kind: string; transcriptJobId?: string; throughMs?: number; segmentIds?: string[]; turnId?: string;
+  kind: string; transcriptJobId?: string; throughMs?: number; segmentIds?: string[]; turnId?: string; positionMs?: number;
 }
 export interface SavedContent {
   text: string; question?: string; segments: KnowledgeSegment[]; citations: KnowledgeSegment[];

@@ -1,3 +1,4 @@
+import { requestCode } from './helpers/auth.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -9,7 +10,7 @@ import { mkdtemp, writeFile, readFile, access, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import pg from 'pg';
-import { requestCode, verifyCode, authenticate, tokenDigest } from '../packages/domain/src/auth.ts';
+import { verifyCode, authenticate, tokenDigest } from '../packages/domain/src/auth.ts';
 import { getPlayback, takeOver, reportPlayback, revokeSession, eventBatch } from '../packages/domain/src/playback.ts';
 import { playbackEvents } from '../apps/web/lib/events.ts';
 import { checkOrigin, currentAccount, jsonBody, sessionCookie, sessionToken } from '../apps/web/lib/api.ts';

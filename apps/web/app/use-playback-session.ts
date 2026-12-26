@@ -52,6 +52,11 @@ function followingPosition(snapshot: SyncedPlayback, elapsedMs: number): number 
   return elapsedMs > 0 && snapshot.looping && snapshot.durationMs > 0 ? projected % snapshot.durationMs : Math.min(projected, snapshot.durationMs);
 }
 const fixtureSource = '/audio/playback-check.wav';
+const cachePreference = 'yuqu-cache-playing-episode-v1';
+const mediaPath = (id: string) => `/api/media/${encodeURIComponent(id)}`;
+interface EpisodeCache {
+  mediaId: string; controller: AbortController; blob?: Blob; url?: string; ready?: boolean;
+}
 
 function waitForMedia(audio: HTMLAudioElement, ready: () => boolean, event: string, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
@@ -103,6 +108,12 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
   const mediaGeneration = useRef(0);
   const mediaRequest = useRef<AbortController | null>(null);
   const loadedMediaId = useRef(FIXTURE_MEDIA);
+  const [cacheEnabled, setCacheEnabled] = useState(false);
+  const [cacheStatus, setCacheStatus] = useState('');
+  const [switchingSource, setSwitchingSource] = useState(false);
+  const cacheEnabledRef = useRef(false);
+  const episodeCache = useRef<EpisodeCache | null>(null);
+  const sourceSwitch = useRef(false);
   const returnRef = useRef<ReturnPoint | null>(null);
   const [returnPoint, setReturnPoint] = useState<ReturnPoint | null>(null);
   const replayEnd = useRef<number | null>(null);
@@ -120,6 +131,93 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     const active = activationRef.current, current = snapshotRef.current;
     return !!active && !!current && current.ownerSessionId === accountRef.current?.session.id &&
       active.generation === current.generation && active.playbackSessionId === current.playbackSessionId;
+  }
+
+  function releaseEpisodeCache() {
+    const entry = episodeCache.current;
+    if (!entry) return;
+    episodeCache.current = null;
+    entry.controller.abort();
+    const audio = player.current;
+    if (entry.url) {
+      if (audio?.src === entry.url) {
+        audio.pause(); audio.removeAttribute('src'); audio.load();
+        loadedMediaId.current = '';
+      }
+      URL.revokeObjectURL(entry.url);
+    }
+    sourceSwitch.current = false;
+    if (mounted.current) { setSwitchingSource(false); setCacheStatus(''); }
+  }
+
+  async function cacheCurrentEpisode() {
+    const audio = player.current, id = loadedMediaId.current;
+    if (!audio || !id || id === FIXTURE_MEDIA || audio.paused || !ownsPlayback() || preparing.current ||
+        !cacheEnabledRef.current || episodeCache.current) return;
+    const entry: EpisodeCache = { mediaId: id, controller: new AbortController() };
+    episodeCache.current = entry;
+    const signal = entry.controller.signal;
+    const active = () => mounted.current && episodeCache.current === entry && ownsPlayback() && !signal.aborted;
+    setCacheStatus('正在缓存本期音频，完成前仍需联网…');
+    try {
+      const { downloadEpisodeAudio } = await import('./episode-audio-cache');
+      if (!active()) return;
+      const blob = await downloadEpisodeAudio(mediaPath(id), signal, percent => {
+        if (active()) setCacheStatus(`正在缓存本期音频 ${percent}%`);
+      });
+      if (!active()) return;
+      const position = audio.currentTime, rate = audio.playbackRate, looping = audio.loop, playing = !audio.paused && !audio.ended;
+      const switchTo = async (url: string) => {
+        audio.src = url; audio.load();
+        await waitForMedia(audio, () => audio.readyState >= 1, 'loadedmetadata', signal);
+        if (!active()) return;
+        const target = Math.min(position, Number.isFinite(audio.duration) ? audio.duration : position);
+        audio.currentTime = target;
+        await waitForMedia(audio, () => !audio.seeking && Math.abs(audio.currentTime - target) < 0.5, 'seeked', signal);
+        if (!active()) return;
+        audio.playbackRate = rate; audio.loop = looping;
+        if (playing) {
+          const started = waitForMedia(audio, () => !audio.paused && audio.readyState >= 3, 'playing', signal);
+          await Promise.all([audio.play(), started]);
+        }
+      };
+      entry.url = URL.createObjectURL(blob);
+      sourceSwitch.current = true; setSwitchingSource(true);
+      try {
+        await switchTo(entry.url);
+        if (!active()) return;
+        entry.blob = blob; entry.ready = true;
+        setCacheStatus('本期已缓存，可断网继续听。');
+      } catch {
+        if (!active()) return;
+        // Keep the current activation and its playback settings when the local
+        // decoder or the browser's playback permission rejects the handoff.
+        URL.revokeObjectURL(entry.url); entry.url = undefined;
+        try { await switchTo(mediaPath(id)); }
+        catch (error) { if (active()) setError('音频未能继续播放，请重新点击播放。'); throw error; }
+        throw new Error('本地音频未能播放。');
+      } finally {
+        if (active()) {
+          sourceSwitch.current = false; setSwitchingSource(false); mediaChanged(true);
+        }
+      }
+    } catch (error) {
+      if (active()) setCacheStatus(error instanceof DOMException && error.name === 'QuotaExceededError'
+        ? error.message : '本期缓存未完成，仍需联网。重新开启此设置可重试。');
+    }
+  }
+
+  function changeCacheEnabled(enabled: boolean) {
+    cacheEnabledRef.current = enabled; setCacheEnabled(enabled);
+    try { localStorage.setItem(cachePreference, enabled ? '1' : '0'); } catch { /* The preference still works for this tab. */ }
+    if (enabled) void cacheCurrentEpisode();
+    else if (!episodeCache.current?.ready && !sourceSwitch.current) releaseEpisodeCache();
+  }
+
+  function removeCachedMedia(id: string) {
+    // A confirmed removal must stop the cached source even if refreshing the
+    // account snapshot immediately afterwards fails.
+    if (episodeCache.current?.mediaId === id) deactivate();
   }
 
   function restoreAttemptMatches(point: ReturnPoint, attempt: RestoreAttempt): boolean {
@@ -152,6 +250,7 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     activationRef.current = null; setActivation(null); pending.current = false;
     unconfirmed.current = null; retryAt.current = 0;
     player.current?.pause();
+    releaseEpisodeCache();
   }
 
   function cancelRecovery() {
@@ -201,11 +300,15 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     if (!ownsPlayback()) deactivate();
   }
 
-  function openAccount(profile: AccountSession) {
-    ++epoch.current; stopConnection();
+  function openAccount(profile: AccountSession, keepCurrentPlayback = false) {
+    if (keepCurrentPlayback) {
+      cancelRecovery(); connected.current = false; sourceRef.current?.close();
+    } else {
+      ++epoch.current; stopConnection(); snapshotRef.current = null; setSnapshot(null);
+    }
     const currentEpoch = epoch.current;
-    accountRef.current = profile; snapshotRef.current = null;
-    setAccount(profile); setSnapshot(null); setError(''); setLoading(false); setBusy(false); setConnection('正在连接播放进度…');
+    accountRef.current = profile;
+    setAccount(profile); setError(''); setLoading(false); setBusy(false); setConnection('正在连接播放进度…');
     const source = new EventSource('/api/events');
     sourceRef.current = source;
     const live = () => mounted.current && currentEpoch === epoch.current && sourceRef.current === source;
@@ -283,7 +386,7 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
   }
 
   async function flush() {
-    if (preparing.current || uploading.current || (!pending.current && !unconfirmed.current) || !connected.current || !ownsPlayback() || Date.now() < retryAt.current) return;
+    if (preparing.current || sourceSwitch.current || uploading.current || (!pending.current && !unconfirmed.current) || !connected.current || !ownsPlayback() || Date.now() < retryAt.current) return;
     const audio = player.current, current = snapshotRef.current, active = activationRef.current;
     if (!audio || !current || !active || loadedMediaId.current !== current.mediaVersionId || (audio.seeking && !unconfirmed.current)) return;
     const currentEpoch = epoch.current;
@@ -328,13 +431,13 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
   flushRef.current = () => { void flush(); };
 
   function queueReport() {
-    if (preparing.current || !ownsPlayback()) return;
+    if (preparing.current || sourceSwitch.current || !ownsPlayback()) return;
     pending.current = true; flushRef.current();
   }
 
   function mediaChanged(upload = false) {
     const audio = player.current;
-    if (!audio) return;
+    if (!audio || sourceSwitch.current) return;
     if (accountRef.current && !ownsPlayback() && !audio.paused) audio.pause();
     if (replayEnd.current !== null && ownsPlayback() && !preparing.current && audio.currentTime * 1000 >= replayEnd.current) {
       replayEnd.current = null; audio.pause(); upload = true;
@@ -344,10 +447,14 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     if (upload) queueReport();
   }
 
+  function mediaError() {
+    if (!sourceSwitch.current && player.current?.error) setError('音频暂时无法加载，请重新点击播放；也可以检查连接后重试。');
+  }
+
   async function activateHere(mediaVersionId?: string, positionMs?: number, restore?: ReturnPoint,
     replayAttempt?: ReplayAttempt, restoreAttempt?: RestoreAttempt): Promise<SyncedPlayback | null> {
     const audio = player.current;
-    if (!audio || takingOver.current !== null) return null;
+    if (!audio || takingOver.current !== null || sourceSwitch.current) return null;
     setError('');
     if (positionMs !== undefined && (!mediaVersionId || !Number.isSafeInteger(positionMs) || positionMs < 0 || !accountRef.current)) {
       setError('引用的回听位置不可用，请重新读取对话。'); return null;
@@ -359,6 +466,14 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     }
     if (!mediaVersionId && ownsPlayback() && !audio.paused) { audio.pause(); queueReport(); return null; }
     const current = snapshotRef.current;
+    // The owning tab can resume its prepared copy even before the browser
+    // detects a lost connection. Reconciliation still fences a peer takeover.
+    if (current && ownsPlayback() && episodeCache.current?.ready && !restore && positionMs === undefined &&
+        (!mediaVersionId || current.mediaVersionId === mediaVersionId)) {
+      try { await audio.play(); queueReport(); }
+      catch { setError('本期音频未能继续播放，请重试。'); }
+      return current;
+    }
     if (!current || !connected.current) { setError('请等待进度连接后，再在此设备播放。'); return null; }
     if (restore) {
       const sameSavedSnapshot = current.generation === restore.generation && current.playbackSessionId === restore.playbackSessionId &&
@@ -371,12 +486,15 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     }
     const currentEpoch = epoch.current;
     takingOver.current = currentEpoch; setBusy(true);
+    const previousCache = episodeCache.current;
+    const requestedId = mediaVersionId ?? current.mediaVersionId;
+    const retainedBlob = previousCache?.ready && previousCache.mediaId === requestedId ? previousCache.blob : undefined;
     // Retire any old upload before changing content. The server's generation
     // check also fences an already in-flight report from the former media.
     deactivate();
     let controller: AbortController | undefined;
     try {
-      // Every explicit resume creates a generation, including another tab sharing this cookie.
+      // A takeover creates a new generation, including for another tab sharing this cookie.
       const expectedGeneration = restoreAttempt?.expectedGeneration ?? restore?.generation ?? replayAttempt?.expectedGeneration ?? current.generation;
       const result = await request<PlaybackResult>('/api/playback/takeover', {
         requestId: restoreAttempt?.requestId ?? replayAttempt?.requestId ?? crypto.randomUUID(), expectedGeneration,
@@ -405,9 +523,13 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
         preparedGeneration === mediaGeneration.current && activationRef.current === nextActivation;
       // A decoder can retain its EOF state after seeking back from the end.
       // Explicit resume reloads that decoder before restoring the saved position.
-      if (loadedMediaId.current !== next.mediaVersionId || audio.error || audio.ended) {
+      if (retainedBlob && requestedId === next.mediaVersionId) {
+        const url = URL.createObjectURL(retainedBlob);
+        episodeCache.current = { mediaId: requestedId, controller: new AbortController(), blob: retainedBlob, url };
+        loadedMediaId.current = next.mediaVersionId; audio.src = url; audio.load();
+      } else if (loadedMediaId.current !== next.mediaVersionId || audio.error || audio.ended) {
         loadedMediaId.current = next.mediaVersionId;
-        audio.src = next.mediaVersionId === FIXTURE_MEDIA ? fixtureSource : `/api/media/${encodeURIComponent(next.mediaVersionId)}`;
+        audio.src = next.mediaVersionId === FIXTURE_MEDIA ? fixtureSource : mediaPath(next.mediaVersionId);
         audio.load();
       }
       await waitForMedia(audio, () => audio.readyState >= 1, 'loadedmetadata', controller.signal);
@@ -424,6 +546,9 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
       }
       if (!active()) { if (mediaGeneration.current === preparedGeneration) audio.pause(); return null; }
       preparing.current = false; mediaRequest.current = null;
+      if (episodeCache.current?.blob) {
+        episodeCache.current.ready = true; setCacheStatus('本期已缓存，可断网继续听。');
+      } else void cacheCurrentEpisode();
       queueReport();
       return next;
     } catch (error) {
@@ -549,9 +674,13 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     if (player.current) { player.current.loop = looping; mediaChanged(true); }
   }
 
-  async function requestCode(email: string) {
+  async function requestSendCaptcha(email: string) {
     requireCookieLock();
-    return request<{ challengeId: string; expiresIn: number; retryAfter: number; delivery: 'local' | 'smtp' }>('/api/auth/request-code', { email });
+    return request<{ captchaId: string; prompt: string; expiresIn: number }>('/api/auth/send-captcha', { email });
+  }
+  async function requestCode(email: string, captchaId: string, captchaAnswer: string) {
+    requireCookieLock();
+    return request<{ challengeId: string; expiresIn: number; retryAfter: number; delivery: 'local' | 'smtp' }>('/api/auth/request-code', { email, captchaId, captchaAnswer });
   }
   async function verifyCode(email: string, challengeId: string, code: string) {
     await withCookieLock(async () => {
@@ -599,7 +728,7 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
   }
 
   function reconnect() {
-    if (accountRef.current) openAccount(accountRef.current);
+    if (accountRef.current) openAccount(accountRef.current, !!episodeCache.current?.ready && ownsPlayback());
   }
   async function refreshPlayback() {
     const currentEpoch = epoch.current;
@@ -613,6 +742,10 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
 
   useEffect(() => {
     mounted.current = true;
+    try {
+      cacheEnabledRef.current = localStorage.getItem(cachePreference) === '1';
+      setCacheEnabled(cacheEnabledRef.current);
+    } catch { /* Storage can be unavailable in a private browser context. */ }
     const channel = new BroadcastChannel('yuqu-account-v1');
     accountChannel.current = channel;
     channel.onmessage = event => { if (event.data?.type === 'session-changed' && mounted.current) void reloadAccount(); };
@@ -624,6 +757,7 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     }, 3000);
     return () => {
       mounted.current = false; ++epoch.current;
+      releaseEpisodeCache();
       cancelRecovery();
       ++mediaGeneration.current; mediaRequest.current?.abort(); mediaRequest.current = null; preparing.current = false;
       channel.close(); accountChannel.current = null;
@@ -654,7 +788,7 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
   function captureMoment() {
     const current = snapshotRef.current;
     if (!current || !account || accountRef.current?.session.id !== account.session.id || busy ||
-      takingOver.current !== null || preparing.current || replayInFlight.current || !snapshot ||
+      takingOver.current !== null || preparing.current || sourceSwitch.current || replayInFlight.current || !snapshot ||
       current.mediaVersionId !== snapshot.mediaVersionId || current.generation !== snapshot.generation ||
       current.playbackSessionId !== snapshot.playbackSessionId || !Number.isSafeInteger(current.durationMs) || current.durationMs <= 0) return null;
     let positionMs: number;
@@ -673,7 +807,8 @@ export function usePlaybackSession(player: RefObject<HTMLAudioElement | null>) {
     if (!Number.isSafeInteger(positionMs) || positionMs < 0) return null;
     return { mediaVersionId: current.mediaVersionId, positionMs: Math.min(current.durationMs, positionMs), title: current.title || '当前节目' };
   }
-  return { account, snapshot, loading, busy, error, setError, connection, own, following, view, stale, captureMoment,
-    canControl: !loading && (!account || own), mediaChanged, playHere, seek, setSpeed, setLooping,
-    requestCode, verifyCode, logout, reconnect, refreshPlayback, replayCitation, restorePlayback, continuePlayback, returnPoint, clearReturnPoint };
+  return { account, snapshot, loading, busy: busy || switchingSource, captureMoment, error, setError, connection, own, following, view, stale,
+    cacheEnabled, cacheStatus, changeCacheEnabled, cacheCurrentEpisode, removeCachedMedia,
+    canControl: !loading && (!account || own), mediaChanged, mediaError, playHere, seek, setSpeed, setLooping,
+    requestSendCaptcha, requestCode, verifyCode, logout, reconnect, refreshPlayback, replayCitation, restorePlayback, continuePlayback, returnPoint, clearReturnPoint };
 }

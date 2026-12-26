@@ -5,12 +5,14 @@ import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { EventStream, StreamEvent, StreamState } from './EventStream';
 import { PlaybackService, PlaybackViewState } from './PlaybackService';
+import { DiagnosticReport, createTranscriptDiagnosticReport, diagnosticPreview } from './DiagnosticReport';
 import { SessionVault, StoredSession } from './SessionVault';
 
 interface AccountUser { id: string; email: string; }
 interface DeviceSession { id: string; deviceName: string; client: string; expiresAt: string; }
 interface ApiErrorValue { code: string; message: string; }
 interface ApiReply {
+  reportId?: string;
   items?: LibraryItem[];
   usage?: LibraryUsage;
   jobs?: ImportJob[];
@@ -32,6 +34,8 @@ interface ApiReply {
   session?: DeviceSession;
   token?: string;
   challengeId?: string;
+  captchaId?: string;
+  prompt?: string;
   expiresIn?: number;
   retryAfter?: number;
   delivery?: string;
@@ -71,7 +75,8 @@ interface PlaybackReport {
   state: string;
   looping: boolean;
 }
-interface CodeRequest { email: string; }
+interface CaptchaRequest { email: string; }
+interface CodeRequest { email: string; captchaId: string; captchaAnswer: string; }
 interface VerifyRequest { email: string; challengeId: string; code: string; client: string; deviceName: string; }
 interface TakeoverRequest {
   requestId: string; expectedGeneration: number; mediaVersionId?: string; positionMs?: number;
@@ -94,6 +99,7 @@ export interface ImportJob {
 }
 export interface FeedEpisode { url: string; title: string; }
 export interface TranscriptJob {
+  sourceLabel?: string;
   id: string; status: string; attempts: number; durationMs: number; completedMs: number;
   model: string | null; error: string | null; updatedAt: string;
 }
@@ -117,6 +123,12 @@ class ApiFailure extends Error {
 }
 
 export interface AccountViewState {
+  diagnosticId: string;
+  diagnosticKind: string;
+  diagnosticPhase: string;
+  diagnosticPreview: string;
+  diagnosticError: string;
+  transcriptDiagnosticAvailable: boolean;
   title: string;
   mediaVersionId: string;
   libraryItems: LibraryItem[];
@@ -196,6 +208,9 @@ export interface AccountViewState {
   savedError: string;
   savedCanNext: boolean;
   savedThisEpisode: boolean;
+  canRememberMoment: boolean;
+  momentButtonLabel: string;
+  momentFeedback: string;
   replayReturnLabel: string;
   loggedIn: boolean;
   busy: boolean;
@@ -203,6 +218,9 @@ export interface AccountViewState {
   email: string;
   baseUrl: string;
   challengeReady: boolean;
+  captchaId: string;
+  captchaPrompt: string;
+  captchaReady: boolean;
   retrySeconds: number;
   hint: string;
   error: string;
@@ -240,6 +258,11 @@ export class AccountSync {
   private profile: DeviceSession | undefined = undefined;
   private accountEmail: string = '';
   private challengeId: string = '';
+  private captchaId: string = '';
+  private captchaPrompt: string = '';
+  private captchaEmail: string = '';
+  private captchaBaseUrl: string = '';
+  private captchaExpiresAt: number = 0;
   private challengeEmail: string = '';
   private challengeBaseUrl: string = '';
   private retryAt: number = 0;
@@ -287,6 +310,13 @@ export class AccountSync {
   private transcriptError: string = '';
   private transcriptJob: TranscriptJob | null = null;
   private transcriptIdentity: string = '';
+  private failedTranscriptAt: number = -1;
+  private transcriptDiagnostics: Map<string, DiagnosticReport> = new Map<string, DiagnosticReport>();
+  private diagnosticDraft: DiagnosticReport | undefined = undefined;
+  private diagnosticPhase: string = '';
+  private diagnosticAttempt: number = 0;
+  private diagnosticText: string = '';
+  private diagnosticError: string = '';
   private transcriptSegments: TranscriptSegment[] = [];
   private transcriptPageCursor: number = -1;
   private transcriptNextCursor: number | null = null;
@@ -379,6 +409,10 @@ export class AccountSync {
   private pendingReplayPoint: ReplayPoint | null = null;
   private replayChanging: boolean = false;
   private pendingSave: SaveRequest | null = null;
+  private pendingMoment: SaveRequest | null = null;
+  private momentBusy: boolean = false;
+  private momentFeedback: string = '';
+  private momentSavedAt: number = 0;
 
   private constructor() {
     this.stream = new EventStream((event: StreamEvent) => { this.receiveEvent(event); },
@@ -396,7 +430,7 @@ export class AccountSync {
   async initialize(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
-    this.player.setPlaybackPermission(() => this.mayControl());
+    this.player.setPlaybackPermission(() => this.mayControl(), () => this.controlsCurrentMedia());
     const lifecycle: number = ++this.lifecycle;
     this.unsubscribePlayer = this.player.subscribe((state: PlaybackViewState) => { this.observePlayer(state); });
     this.ticker = setInterval(() => { this.tick(); }, 1000);
@@ -437,6 +471,12 @@ export class AccountSync {
     const localAligned: boolean = owner && !this.aligning && local.mediaVersionId === snapshot?.mediaVersionId;
     const stale: boolean = loggedIn && (this.lastConfirmed === 0 || Date.now() - this.lastConfirmed > 10000 ||
       (snapshot !== undefined && snapshot.state === 'playing' && Date.now() - Date.parse(snapshot.updatedAt) > 10000));
+    const audioAvailable: boolean = this.libraryItems.find((item: LibraryItem) => item.mediaVersionId === snapshot?.mediaVersionId)?.audioAvailable !== false;
+    const positionMs: number = loggedIn && !localAligned && snapshot !== undefined ? this.projectPosition(snapshot) : local.positionMs;
+    const momentReady: boolean = loggedIn && snapshot !== undefined && this.foreground && !this.busy && !this.aligning &&
+      !this.replayChanging && this.pendingTakeover === undefined && audioAvailable &&
+      (owner ? localAligned && local.contentId === snapshot.contentId && local.ready && !local.busy && !local.recovering : !stale) &&
+      Number.isFinite(positionMs) && positionMs >= 0 && positionMs <= snapshot.durationMs;
     let syncStatus: string = '登录后可同步播放进度';
     if (loggedIn) {
       if (snapshot === undefined) syncStatus = '正在读取播放进度';
@@ -446,10 +486,13 @@ export class AccountSync {
     }
     return {
       title: loggedIn ? snapshot?.title ?? '正在读取内容' : local.title,
+      diagnosticId: this.diagnosticDraft?.reportId ?? '', diagnosticKind: this.diagnosticDraft?.kind ?? '',
+      diagnosticPhase: this.diagnosticPhase, diagnosticPreview: this.diagnosticText, diagnosticError: this.diagnosticError,
+      transcriptDiagnosticAvailable: this.canReportTranscript(),
       mediaVersionId: loggedIn ? snapshot?.mediaVersionId ?? '' : local.mediaVersionId,
       libraryItems: this.libraryItems.slice(), importJobs: this.importJobs.slice(),
       libraryUsage: this.libraryUsage,
-      audioAvailable: this.libraryItems.find((item: LibraryItem) => item.mediaVersionId === snapshot?.mediaVersionId)?.audioAvailable !== false,
+      audioAvailable: audioAvailable,
       readingMediaVersionId: this.readingItem?.mediaVersionId ?? '', readingTitle: this.readingItem?.title ?? '',
       readingArchived: this.readingItem?.audioAvailable === false,
       contentPositionMs: this.readingItem !== null ? 0 :
@@ -495,14 +538,19 @@ export class AccountSync {
       summaryEvidenceError: this.summaryEvidenceError, summaryExpandedNode: this.summaryExpandedNode,
       savedOpen: this.savedOpen, savedItems: this.savedItems.slice(), savedBusy: this.savedBusy || this.savedMutationBusy, savedEditing: this.savedEditing,
       savedError: this.savedError, savedCanNext: this.savedCursor !== null, savedThisEpisode: this.savedThisEpisode,
+      canRememberMoment: momentReady && !this.momentBusy && Date.now() - this.momentSavedAt >= 1000,
+      momentButtonLabel: this.momentBusy ? '正在记下…' : this.pendingMoment === null ? '记下刚才' : '重试记下',
+      momentFeedback: this.momentSavedAt > 0 && Date.now() - this.momentSavedAt >= 5000 ? '' : this.momentFeedback,
       replayReturnLabel: this.replayPoint === null ? '' : `在本机返回 ${this.timeLabel(this.replayPoint.positionMs)}`,
       loggedIn: loggedIn, busy: this.busy, restoring: this.restoring, email: this.accountEmail,
       baseUrl: this.baseUrl, challengeReady: this.challengeId.length > 0 && Date.now() < this.challengeExpiresAt,
+      captchaId: this.captchaId, captchaPrompt: this.captchaPrompt,
+      captchaReady: this.captchaId.length > 0 && Date.now() < this.captchaExpiresAt,
       retrySeconds: Math.max(0, Math.ceil((this.retryAt - Date.now()) / 1000)), hint: this.hint,
       error: this.error.length > 0 ? this.error : this.syncError,
       syncStatus: syncStatus, stale: stale, owner: owner, revision: snapshot?.revision ?? 0,
       generation: snapshot?.generation ?? 0, sequence: snapshot?.sequence ?? 0,
-      positionMs: loggedIn && !localAligned && snapshot !== undefined ? this.projectPosition(snapshot) : local.positionMs,
+      positionMs: positionMs,
       durationMs: loggedIn && snapshot !== undefined ? snapshot.durationMs : local.durationMs,
       speed: loggedIn && !localAligned && snapshot !== undefined ? snapshot.speed : local.rate,
       playing: loggedIn && !localAligned && snapshot !== undefined ? snapshot.state === 'playing' : local.playerState === 'playing',
@@ -510,7 +558,39 @@ export class AccountSync {
     };
   }
 
-  async requestCode(baseUrl: string, email: string): Promise<void> {
+  invalidateCaptcha(): void {
+    this.captchaId = ''; this.captchaPrompt = ''; this.captchaEmail = '';
+    this.captchaBaseUrl = ''; this.captchaExpiresAt = 0;
+    this.emit();
+  }
+
+  async requestCaptcha(baseUrl: string, email: string): Promise<void> {
+    if (this.busy || this.restoring || this.profile !== undefined) return;
+    const lifecycle: number = ++this.lifecycle;
+    this.busy = true; this.error = '';
+    this.invalidateCaptcha();
+    try {
+      const base: string = this.validateBase(baseUrl);
+      const normalizedEmail: string = email.trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) throw new Error('请输入有效邮箱');
+      const body: CaptchaRequest = { email: normalizedEmail };
+      const reply: ApiReply = await this.request(base, '/api/auth/send-captcha', http.RequestMethod.POST, JSON.stringify(body));
+      if (!this.live(lifecycle)) return;
+      if (!reply.captchaId || !reply.prompt || !Number.isFinite(reply.expiresIn) || (reply.expiresIn ?? 0) <= 0) {
+        throw new Error('简易验证码响应无效，请重试');
+      }
+      this.captchaId = reply.captchaId; this.captchaPrompt = reply.prompt;
+      this.captchaEmail = normalizedEmail; this.captchaBaseUrl = base;
+      this.captchaExpiresAt = Date.now() + (reply.expiresIn ?? 300) * 1000;
+      this.hint = '请完成简易验证，再发送邮箱验证码。题目 5 分钟内有效。';
+    } catch (error) {
+      if (this.live(lifecycle)) this.error = (error as Error).message;
+    } finally {
+      if (this.live(lifecycle)) { this.busy = false; this.emit(); }
+    }
+  }
+
+  async requestCode(baseUrl: string, email: string, captchaAnswer: string): Promise<void> {
     if (this.busy || this.restoring || this.profile !== undefined) return;
     const lifecycle: number = ++this.lifecycle;
     this.busy = true;
@@ -520,7 +600,11 @@ export class AccountSync {
       const base: string = this.validateBase(baseUrl);
       const normalizedEmail: string = email.trim().toLowerCase();
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) throw new Error('请输入有效邮箱');
-      const body: CodeRequest = { email: normalizedEmail };
+      if (base !== this.captchaBaseUrl || normalizedEmail !== this.captchaEmail ||
+        this.captchaId.length === 0 || Date.now() >= this.captchaExpiresAt) throw new Error('请先为当前邮箱获取简易验证码');
+      if (!/^[0-9]{1,2}$/.test(captchaAnswer.trim())) throw new Error('请输入简易验证码的计算结果');
+      const body: CodeRequest = { email: normalizedEmail, captchaId: this.captchaId, captchaAnswer: captchaAnswer.trim() };
+      this.invalidateCaptcha();
       const reply: ApiReply = await this.request(base, '/api/auth/request-code', http.RequestMethod.POST, JSON.stringify(body));
       if (!this.live(lifecycle)) return;
       if (typeof reply.challengeId !== 'string' || reply.challengeId.length === 0) throw new Error('验证码请求响应无效');
@@ -647,8 +731,7 @@ export class AccountSync {
       await this.player.pause();
       this.assertControl(lifecycle, epoch);
       await this.player.loadMedia(snapshot.contentId, snapshot.mediaVersionId, snapshot.title ?? '鱼趣音频',
-        snapshot.mediaVersionId === 'fixture-pcm-v1' ? '' : this.baseUrl,
-        snapshot.mediaVersionId === 'fixture-pcm-v1' ? '' : this.token);
+        snapshot.mediaVersionId === 'fixture-pcm-v1' ? '' : this.baseUrl, this.token);
       this.assertControl(lifecycle, epoch);
       await this.waitReady(lifecycle, epoch, snapshot.mediaVersionId);
       const position: number = this.projectPosition(snapshot);
@@ -687,6 +770,49 @@ export class AccountSync {
         this.aligning = false;
         this.busy = false;
         this.emit();
+      }
+    }
+  }
+
+  async playTranscriptSegment(segmentId: string): Promise<boolean> {
+    if (!this.profile || !this.snapshot || !this.foreground || !this.transcriptOpen || this.transcriptJob === null ||
+      this.busy || this.replayChanging || this.selectedAnchor !== null) return false;
+    const segment: TranscriptSegment | undefined = this.transcriptSegments.find((row: TranscriptSegment) => row.id === segmentId);
+    if (!segment || segment.startMs >= this.contentDurationMs()) return false;
+    const mediaId: string = this.contentMediaId();
+    if (this.readingItem?.audioAvailable === false ||
+      this.libraryItems.find((item: LibraryItem) => item.mediaVersionId === mediaId)?.audioAvailable === false) {
+      this.error = '音频已清理，仍可阅读文稿'; this.emit(); return false;
+    }
+    const lifecycle: number = this.lifecycle, syncEpoch: number = this.syncEpoch, reading: number = this.readingIntentEpoch;
+    if (mediaId !== this.snapshot.mediaVersionId || !this.mayControl()) {
+      await this.takeover(mediaId, segment.startMs);
+      const active: PlaybackViewState = this.player.getSnapshot();
+      return this.syncLive(lifecycle, syncEpoch) && this.readingIntentEpoch === reading && this.mayControl() &&
+        active.mediaVersionId === mediaId && active.playerState === 'playing' && this.error.length === 0;
+    }
+    const player: PlaybackViewState = this.player.getSnapshot();
+    if (player.busy || player.recovering) return false;
+    const control: number = this.controlEpoch;
+    this.replayPoint = null; this.pendingReplayPoint = null; this.pendingTakeover = undefined;
+    this.takeoverEpoch = syncEpoch; this.busy = true; this.error = ''; this.emit();
+    try {
+      await this.player.seek(segment.startMs);
+      await this.waitAligned(segment.startMs, player.rate, lifecycle, control);
+      this.assertControl(lifecycle, control);
+      if (this.readingIntentEpoch !== reading || this.contentMediaId() !== mediaId || !this.mayControl()) return false;
+      if (this.player.getSnapshot().playerState !== 'playing') {
+        await this.player.play();
+        this.assertControl(lifecycle, control);
+        if (this.player.getSnapshot().playerState !== 'playing') throw new Error('播放器未能启动，请重试');
+      }
+      return this.readingIntentEpoch === reading;
+    } catch (error) {
+      if (this.syncLive(lifecycle, syncEpoch) && this.controlEpoch === control) this.error = (error as Error).message;
+      return false;
+    } finally {
+      if (this.syncLive(lifecycle, syncEpoch)) {
+        this.takeoverEpoch = -1; this.busy = false; this.emit();
       }
     }
   }
@@ -827,6 +953,97 @@ export class AccountSync {
 
   private contentMediaId(): string { return this.readingItem?.mediaVersionId ?? this.snapshot?.mediaVersionId ?? ''; }
   private contentDurationMs(): number { return this.readingItem?.durationMs ?? this.snapshot?.durationMs ?? 0; }
+
+  private canReportTranscript(): boolean {
+    const job: TranscriptJob | null = this.transcriptJob;
+    return this.profile !== undefined && this.contentMediaId().length > 0 && job !== null &&
+      job.status === 'failed' && job.id === this.transcriptIdentity && Number.isSafeInteger(job.attempts) &&
+      job.attempts >= 0 && this.failedTranscriptAt > 0 && Date.parse(job.updatedAt) === this.failedTranscriptAt;
+  }
+
+  private diagnosticMatches(report: DiagnosticReport): boolean {
+    if (this.profile === undefined) return false;
+    if (report.kind === 'playback') {
+      const local: PlaybackViewState = this.player.getSnapshot();
+      return report.mediaVersionId === this.snapshot?.mediaVersionId && report.mediaVersionId === local.mediaVersionId &&
+        report.reportId === local.diagnosticIncidentId;
+    }
+    return this.canReportTranscript() && report.mediaVersionId === this.contentMediaId() &&
+      report.jobId === this.transcriptIdentity && report.events[0].atMs === this.failedTranscriptAt;
+  }
+
+  previewDiagnostic(kind: string): void {
+    if (this.profile === undefined || this.diagnosticPhase === 'sending') return;
+    let report: DiagnosticReport | undefined = undefined;
+    if (kind === 'playback') {
+      const local: PlaybackViewState = this.player.getSnapshot();
+      if (!local.diagnosticIncidentId || local.mediaVersionId !== this.snapshot?.mediaVersionId) return;
+      report = this.player.getDiagnosticReport();
+    } else if (kind === 'transcription' && this.transcriptJob !== null && this.canReportTranscript()) {
+      const mediaId: string = this.contentMediaId();
+      report = this.transcriptDiagnostics.get(mediaId);
+      if (report === undefined || !this.diagnosticMatches(report)) {
+        const job: TranscriptJob = this.transcriptJob;
+        report = createTranscriptDiagnosticReport(mediaId, job.id, job.completedMs, job.attempts, this.failedTranscriptAt);
+        this.transcriptDiagnostics.set(mediaId, report);
+      }
+    }
+    if (report === undefined || report.kind !== kind || !this.diagnosticMatches(report) ||
+      (this.diagnosticDraft?.reportId === report.reportId && this.diagnosticPhase === 'sent')) return;
+    this.diagnosticDraft = report;
+    this.diagnosticText = diagnosticPreview(report);
+    this.diagnosticPhase = 'preview';
+    this.diagnosticError = '';
+    this.emit();
+  }
+
+  cancelDiagnostic(reportId: string): void {
+    if (this.diagnosticDraft?.reportId !== reportId || this.diagnosticPhase === 'sending') return;
+    this.clearDiagnosticDraft();
+    this.emit();
+  }
+
+  async submitDiagnostic(reportId: string): Promise<void> {
+    const report: DiagnosticReport | undefined = this.diagnosticDraft;
+    if (report === undefined || report.reportId !== reportId || !this.diagnosticMatches(report) ||
+      (this.diagnosticPhase !== 'preview' && this.diagnosticPhase !== 'failed')) return;
+    const lifecycle: number = this.lifecycle, syncEpoch: number = this.syncEpoch;
+    const attempt: number = ++this.diagnosticAttempt;
+    this.diagnosticPhase = 'sending';
+    this.diagnosticError = '';
+    try {
+      const pending: Promise<ApiReply> = this.authRequest('/api/diagnostics', http.RequestMethod.POST,
+        JSON.stringify(report), lifecycle, syncEpoch);
+      this.emit();
+      const reply: ApiReply = await pending;
+      if (!this.syncLive(lifecycle, syncEpoch) || attempt !== this.diagnosticAttempt) return;
+      if (reply.reportId !== report.reportId) throw new Error('报告编号不匹配');
+      this.diagnosticPhase = 'sent';
+      this.diagnosticText = '';
+    } catch (error) {
+      if (!this.syncLive(lifecycle, syncEpoch) || attempt !== this.diagnosticAttempt) return;
+      this.diagnosticPhase = 'failed';
+      this.diagnosticError = error instanceof ApiFailure && error.status === 429 ?
+        '上传次数已达上限，请稍后重试。' : '暂未收到上传回执，可重试同一份日志。';
+    }
+    this.emit();
+  }
+
+  private clearDiagnosticDraft(): void {
+    this.diagnosticAttempt++;
+    this.diagnosticDraft = undefined;
+    this.diagnosticText = '';
+    this.diagnosticError = '';
+    this.diagnosticPhase = '';
+  }
+
+  private clearAccountDiagnostics(): void {
+    this.clearDiagnosticDraft();
+    this.failedTranscriptAt = -1;
+    this.transcriptDiagnostics.clear();
+    this.player.clearDiagnosticReports();
+  }
+
   private readingRemoved(error: Error, mediaId: string): boolean {
     if (error instanceof ApiFailure && error.status === 404 && this.readingItem?.mediaVersionId === mediaId) {
       this.returnToCurrent('这期资料已删除，已返回当前节目');
@@ -843,7 +1060,7 @@ export class AccountSync {
     this.emit();
   }
 
-  async refreshTranscript(retry: boolean = false, atMs: number = -1): Promise<void> {
+  async refreshTranscript(retry: boolean = false, atMs: number = -1, stillWanted?: () => boolean): Promise<void> {
     if (!this.profile || !this.foreground || !this.transcriptOpen || this.transcriptBusy || this.contentMediaId().length === 0) return;
     if (retry && this.readingItem?.audioAvailable === false) return;
     const mediaId: string = this.contentMediaId();
@@ -858,7 +1075,7 @@ export class AccountSync {
       const reply: ApiReply = await this.authRequest(retry ? `${path}/retry` : `${path}?${query}`,
         retry ? http.RequestMethod.POST : http.RequestMethod.GET, '', lifecycle, syncEpoch);
       if (!this.syncLive(lifecycle, syncEpoch) || generation !== this.transcriptGeneration ||
-        mediaId !== this.contentMediaId() || !this.transcriptOpen || !this.foreground) return;
+        mediaId !== this.contentMediaId() || !this.transcriptOpen || !this.foreground || (stillWanted && !stillWanted())) return;
       this.validateTranscript(reply, mediaId);
       const job: TranscriptJob | null = reply.job as TranscriptJob | null;
       const identity: string = job?.id ?? 'none';
@@ -869,15 +1086,20 @@ export class AccountSync {
       }
       if (changed || retry) this.transcriptPrevious = [];
       this.transcriptIdentity = identity;
-      // Keep displayed sentences and their watermark together while later chunks arrive.
-      if (this.selectedAnchor === null) { this.transcriptJob = job; this.transcriptSegments = (reply.segments as TranscriptSegment[]).slice(); }
+      this.failedTranscriptAt = job?.status === 'failed' ? Date.parse(job.updatedAt) : -1;
+      // A completed request must not move the cursor underneath a new selection.
+      if (this.selectedAnchor !== null && this.selectedAnchor.transcriptJobId === identity && !retry) return;
+      if (this.selectedAnchor !== null) this.clearSelection();
+      this.transcriptJob = job;
+      this.transcriptSegments = (reply.segments as TranscriptSegment[]).slice();
       this.transcriptPageCursor = reply.pageCursor as number;
       this.transcriptNextCursor = reply.nextCursor as number | null;
       this.transcriptLoaded = true;
       this.transcriptError = '';
     } catch (error) {
       if (this.syncLive(lifecycle, syncEpoch) && generation === this.transcriptGeneration &&
-        mediaId === this.contentMediaId() && !this.readingRemoved(error as Error, mediaId)) this.transcriptError = (error as Error).message;
+        mediaId === this.contentMediaId() && (!stillWanted || stillWanted()) &&
+        !this.readingRemoved(error as Error, mediaId)) this.transcriptError = (error as Error).message;
     } finally {
       if (generation === this.transcriptGeneration) this.transcriptBusy = false;
       if (this.live(lifecycle)) this.emit();
@@ -918,6 +1140,8 @@ export class AccountSync {
     void this.refreshTranscript();
   }
   private clearTranscript(): void {
+    this.failedTranscriptAt = -1;
+    if (this.diagnosticDraft?.kind === 'transcription') this.clearDiagnosticDraft();
     this.clearChapters();
     this.clearSummaries();
     this.clearSelection(); this.clearSearch();
@@ -961,7 +1185,9 @@ export class AccountSync {
 
   private timeLabel(value: number): string {
     const seconds: number = Math.floor(Math.max(0, value) / 1000);
-    return `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, '0')}`;
+    const minutes: number = Math.floor(seconds / 60) % 60;
+    const prefix: string = seconds >= 3600 ? `${Math.floor(seconds / 3600)}:${minutes.toString().padStart(2, '0')}` : minutes.toString();
+    return `${prefix}:${(seconds % 60).toString().padStart(2, '0')}`;
   }
   private captureAnchor(): void {
     if (this.chatScope === 'retrieval') {
@@ -1023,17 +1249,27 @@ export class AccountSync {
   clearSelection(): void { this.selectedSegments = []; this.selectedAnchor = null; this.emit(); }
   toggleSegment(segmentId: string): void {
     if (this.transcriptBusy || this.transcriptJob === null) return;
-    const index: number = this.transcriptSegments.findIndex((segment: TranscriptSegment) => segment.id === segmentId);
-    if (index < 0) return;
     if (this.selectedSegments.length === 1 && this.selectedSegments[0].id === segmentId) { this.clearSelection(); return; }
-    const first: number = this.selectedSegments.length > 0 ? this.transcriptSegments.findIndex((segment: TranscriptSegment) => segment.id === this.selectedSegments[0].id) : index;
-    const from: number = Math.min(first, index), to: number = Math.max(first, index);
-    if (to - from >= 32) { this.transcriptError = '一次最多选择 32 个连续片段'; this.emit(); return; }
+    this.setTranscriptSelectionRange(this.selectedSegments[0]?.id ?? segmentId, segmentId, false);
+  }
+
+  setTranscriptSelectionRange(anchorId: string, endId: string, clampToLimit: boolean = true): void {
+    if (!this.transcriptOpen || this.transcriptJob === null) return;
+    const anchor: number = this.transcriptSegments.findIndex((row: TranscriptSegment) => row.id === anchorId);
+    const end: number = this.transcriptSegments.findIndex((row: TranscriptSegment) => row.id === endId);
+    if (anchor < 0 || end < 0) return;
+    const overLimit: boolean = Math.abs(end - anchor) >= 32;
+    if (overLimit && !clampToLimit) { this.transcriptError = '一次最多选择 32 个连续片段'; this.emit(); return; }
+    const last: number = Math.min(anchor + 31, Math.max(anchor - 31, end));
+    const from: number = Math.min(anchor, last), to: number = Math.max(anchor, last);
+    const message: string = overLimit ? '一次最多选择 32 个连续片段' : '';
+    if (this.selectedSegments[0]?.id === this.transcriptSegments[from].id &&
+      this.selectedSegments[this.selectedSegments.length - 1]?.id === this.transcriptSegments[to].id && this.transcriptError === message) return;
     if (this.selectedAnchor === null) this.selectedAnchor = { kind: 'transcript-selection', transcriptJobId: this.transcriptJob.id,
       throughMs: this.transcriptJob.completedMs, segmentIds: [] };
     this.selectedSegments = this.transcriptSegments.slice(from, to + 1);
     this.selectedAnchor.segmentIds = this.selectedSegments.map((segment: TranscriptSegment) => segment.id);
-    this.transcriptError = ''; this.emit();
+    this.transcriptError = message; this.emit();
   }
   askSelection(): void {
     if (this.selectedAnchor === null || this.chatBusy) return;
@@ -1448,16 +1684,20 @@ export class AccountSync {
     const epoch: number = this.savedEpoch, lifecycle: number = this.lifecycle, syncEpoch: number = this.syncEpoch;
     const mediaId: string = this.savedMediaId;
     const cursor: string | null = next ? this.savedCursor : null;
+    const before: SavedItem[] = this.savedItems;
     this.savedBusy = true; this.lastSavedRefresh = Date.now(); this.emit();
     try {
-      const raw: ApiReply = await this.authRequest(`/api/saved-items?${mediaId.length > 0 ? `mediaVersionId=${encodeURIComponent(mediaId)}&` : ''}${cursor === null ? '' : `cursor=${encodeURIComponent(cursor)}`}`,
+      const raw: ApiReply = await this.authRequest(`/api/saved-items?capabilities=playback-moment-v1${mediaId.length > 0 ? `&mediaVersionId=${encodeURIComponent(mediaId)}` : ''}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`,
         http.RequestMethod.GET, '', lifecycle, syncEpoch);
       if (!this.syncLive(lifecycle, syncEpoch) || epoch !== this.savedEpoch || (this.savedThisEpisode && mediaId !== this.contentMediaId())) return;
       const page: SavedPage = JSON.parse(JSON.stringify(raw)) as SavedPage;
       if (!Array.isArray(page.items)) throw new Error('收藏响应无效');
       if (!next && !reset && this.savedEditing && (this.savedMediaId.length === 0 || this.savedMediaId === this.savedEditingMediaId)) return;
       this.savedExpanded = next || (this.savedExpanded && !reset);
-      this.savedItems = next ? this.savedItems.concat(page.items) : page.items;
+      // A moment may finish saving while this list request is in flight.
+      const keep: SavedItem[] = next ? this.savedItems : this.savedItems === before ? [] :
+        this.savedItems.filter((row: SavedItem) => row.source.kind === 'playback-moment' && !before.some((old: SavedItem) => old.id === row.id));
+      this.savedItems = keep.concat(page.items.filter((row: SavedItem) => !keep.some((old: SavedItem) => old.id === row.id)));
       this.savedCursor = page.nextCursor; this.savedError = '';
     } catch (error) { if (epoch === this.savedEpoch) this.savedError = (error as Error).message; }
     finally { if (epoch === this.savedEpoch) this.savedBusy = false; this.emit(); }
@@ -1467,6 +1707,39 @@ export class AccountSync {
     const source: SavedSource = { kind: 'transcript-selection', transcriptJobId: this.selectedAnchor.transcriptJobId,
       throughMs: this.selectedAnchor.throughMs, segmentIds: this.selectedAnchor.segmentIds?.slice() };
     await this.saveSource(source);
+  }
+  async rememberMoment(): Promise<void> {
+    const playback: AccountViewState = this.getSnapshot();
+    if (!playback.canRememberMoment) return;
+    const positionMs: number = this.pendingMoment?.source.positionMs ?? Math.round(playback.positionMs);
+    const pending: SaveRequest = this.pendingMoment ?? { requestId: util.generateRandomUUID(), mediaVersionId: playback.mediaVersionId,
+      source: { kind: 'playback-moment', positionMs: positionMs } };
+    this.pendingMoment = pending; this.momentBusy = true; this.momentSavedAt = 0; this.momentFeedback = ''; this.emit();
+    try {
+      const reply: ApiReply = await this.authRequest('/api/saved-items', http.RequestMethod.POST,
+        JSON.stringify(pending), this.lifecycle, this.syncEpoch);
+      if (this.pendingMoment !== pending) return;
+      const item: SavedItem = JSON.parse(JSON.stringify(reply)) as SavedItem;
+      if (!item.id || item.kind !== 'excerpt' || item.mediaVersionId !== pending.mediaVersionId ||
+        item.source?.kind !== 'playback-moment' || item.source.positionMs !== positionMs ||
+        typeof item.content?.text !== 'string' || !Array.isArray(item.content.segments) || !Array.isArray(item.content.citations)) {
+        throw new Error('收藏结果尚未确认');
+      }
+      if (this.savedMediaId.length === 0 || this.savedMediaId === item.mediaVersionId) {
+        this.savedItems = [item].concat(this.savedItems.filter((row: SavedItem) => row.id !== item.id));
+      }
+      this.momentFeedback = `已记下 ${this.timeLabel(positionMs)} · 已放入收藏`;
+      this.momentSavedAt = Date.now(); this.pendingMoment = null;
+    } catch (error) {
+      if (this.pendingMoment !== pending) return;
+      if (error instanceof ApiFailure && [400, 403, 404, 409, 422].includes(error.status)) {
+        this.pendingMoment = null; this.momentFeedback = error.message;
+      } else this.momentFeedback = `${this.timeLabel(positionMs)} 保存未确认，可重试`;
+    }
+    this.momentBusy = false; this.emit();
+  }
+  private clearMoment(): void {
+    this.pendingMoment = null; this.momentBusy = false; this.momentFeedback = ''; this.momentSavedAt = 0;
   }
   async saveAnswer(turnId: string): Promise<void> { await this.saveSource({ kind: 'answer', turnId: turnId }); }
   async saveSearchResult(result: SearchResult): Promise<void> {
@@ -1488,6 +1761,11 @@ export class AccountSync {
     return await this.savedAction(`/api/saved-items/${encodeURIComponent(id)}`, http.RequestMethod.PATCH, JSON.stringify(body));
   }
   async deleteSaved(id: string): Promise<void> { await this.savedAction(`/api/saved-items/${encodeURIComponent(id)}`, http.RequestMethod.DELETE, ''); }
+  async replaySavedMoment(item: SavedItem): Promise<void> {
+    const endMs: number | undefined = item.source.positionMs;
+    if (!item.audioAvailable || item.source.kind !== 'playback-moment' || endMs === undefined) return;
+    await this.playExcerpt(item.mediaVersionId, Math.max(0, endMs - 30000), endMs);
+  }
   private async savedAction(path: string, method: http.RequestMethod, body: string): Promise<boolean> {
     if (!this.profile || this.savedBusy || this.savedMutationBusy) return false;
     const lifecycle: number = this.lifecycle, syncEpoch: number = this.syncEpoch;
@@ -1538,7 +1816,8 @@ export class AccountSync {
     this.selectReading(item.mediaVersionId);
     if (this.contentMediaId() !== item.mediaVersionId) { this.savedError = '来源资料已删除或尚未加载'; this.emit(); return; }
     const first: KnowledgeSegment | undefined = item.content.segments[0] ?? item.content.citations[0];
-    if (first !== undefined) await this.showContext(first.startMs);
+    if (item.source.kind === 'playback-moment' && item.source.positionMs !== undefined) await this.showContext(item.source.positionMs);
+    else if (first !== undefined) await this.showContext(first.startMs);
   }
 
   setChatOpen(open: boolean): void {
@@ -1803,6 +2082,8 @@ export class AccountSync {
         }
       }
       this.libraryItems = items;
+      if (this.ownsPlayback() && items.some((item: LibraryItem) =>
+        item.mediaVersionId === this.snapshot?.mediaVersionId && item.audioAvailable === false)) this.dropControl();
       this.libraryUsage = usage ?? null;
       this.importJobs = (replies[1].jobs as ImportJob[]).slice(0, 100);
       if (this.readingItem !== null) {
@@ -1919,7 +2200,9 @@ export class AccountSync {
   }
 
   private installProfile(reply: ApiReply, token: string, base: string): void {
+    this.invalidateCaptcha();
     this.validateProfile(reply);
+    this.clearAccountDiagnostics();
     this.profile = reply.session;
     this.accountEmail = (reply.user as AccountUser).email;
     this.token = token;
@@ -1961,6 +2244,8 @@ export class AccountSync {
     // Keep the account alive but invalidate every request belonging to the old history.
     const previousEpoch: number = this.syncEpoch;
     this.syncEpoch++;
+    this.clearDiagnosticDraft();
+    this.clearMoment();
     this.replayChanging = false; this.replayPoint = null; this.pendingReplayPoint = null;
     this.savedMutationBusy = false; this.savedEpoch++; this.savedBusy = false;
     this.cancelSyncRequests();
@@ -1992,6 +2277,8 @@ export class AccountSync {
     this.syncError = '';
     if (this.snapshot !== undefined && snapshot.revision <= this.snapshot.revision) { this.emit(); return; }
     const previous: SyncedPlayback | undefined = this.snapshot;
+    if (previous === undefined || previous.mediaVersionId !== snapshot.mediaVersionId || previous.generation !== snapshot.generation ||
+      previous.playbackSessionId !== snapshot.playbackSessionId || previous.ownerSessionId !== snapshot.ownerSessionId) this.clearMoment();
     const previousContentId: string = this.contentMediaId();
     this.snapshot = snapshot;
     if (!this.replayChanging && snapshot.ownerSessionId !== this.profile?.id) this.pendingReplayPoint = null;
@@ -2187,6 +2474,9 @@ export class AccountSync {
   }
 
   private clearAccount(): void {
+    this.invalidateCaptcha();
+    this.clearAccountDiagnostics();
+    this.clearMoment();
     this.replayChanging = false;
     this.savedMutationBusy = false; this.savedMediaId = ''; this.savedEditingId = ''; this.savedEditingMediaId = '';
     this.readingIntentEpoch++;
@@ -2266,10 +2556,14 @@ export class AccountSync {
       this.snapshot.ownerSessionId === this.profile.id && this.snapshot.playbackSessionId !== null;
   }
   private mayControl(): boolean {
+    return this.player.getSnapshot().ready && this.controlsCurrentMedia();
+  }
+
+  private controlsCurrentMedia(): boolean {
     const local: PlaybackViewState = this.player.getSnapshot();
-    return local.ready && (this.profile === undefined ? local.mediaVersionId === 'fixture-pcm-v1' :
+    return this.profile === undefined ? local.mediaVersionId === 'fixture-pcm-v1' :
       this.ownsPlayback() && !this.aligning && local.mediaVersionId === this.snapshot?.mediaVersionId &&
-      this.libraryItems.find((item: LibraryItem) => item.mediaVersionId === local.mediaVersionId)?.audioAvailable !== false);
+      this.libraryItems.find((item: LibraryItem) => item.mediaVersionId === local.mediaVersionId)?.audioAvailable !== false;
   }
   private live(lifecycle: number): boolean { return this.initialized && lifecycle === this.lifecycle; }
   private syncLive(lifecycle: number, syncEpoch: number): boolean {
@@ -2279,7 +2573,8 @@ export class AccountSync {
     if (!this.live(lifecycle) || !this.ownsPlayback() || epoch !== this.controlEpoch) throw new Error('播放设备已发生变化');
   }
   private updateNetworkPolicy(): void {
-    this.stream.setForeground(this.foreground || (this.ownsPlayback() && this.lastPlayer.playerState === 'playing'));
+    this.stream.setForeground(this.foreground ||
+      (this.ownsPlayback() && (this.lastPlayer.playerState === 'playing' || this.lastPlayer.recovering === true)));
   }
   private reportState(state: PlaybackViewState): string {
     if (state.buffering && state.playerState === 'playing') return 'buffering';
@@ -2333,6 +2628,7 @@ export class AccountSync {
     }
   }
   private emit(): void {
+    if (this.diagnosticDraft !== undefined && !this.diagnosticMatches(this.diagnosticDraft)) this.clearDiagnosticDraft();
     const snapshot: AccountViewState = this.getSnapshot();
     for (const listener of this.listeners) listener(snapshot);
   }

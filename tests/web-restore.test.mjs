@@ -112,7 +112,7 @@ function createHarness(mode) {
       if (body.intent === 'restore') return restorePlan(body);
       current = snapshot({ revision: current.revision + 1, generation: body.expectedGeneration + 1,
         playbackSessionId: 'p-citation', mediaVersionId: body.mediaVersionId, positionMs: body.positionMs,
-        ownerSessionId: profile.session.id, speed: 1, looping: true });
+        ownerSessionId: profile.session.id, speed: 1, looping: true, durationMs: audio.duration * 1000 });
       return jsonResponse({ accepted: true, snapshot: current });
     }
     throw new Error(`unexpected request ${pathName}`);
@@ -120,7 +120,9 @@ function createHarness(mode) {
 
   let api;
   let mounted = false;
-  const moduleUrl = `data:text/javascript;base64,${Buffer.from(hookCode).toString('base64')}#web-restore-${moduleNumber++}`;
+  const code = mode === 'moment-cache' ? hookCode.replace("import('./episode-audio-cache')",
+    "Promise.resolve({ downloadEpisodeAudio: async () => new Blob(['audio']) })") : hookCode;
+  const moduleUrl = `data:text/javascript;base64,${Buffer.from(code).toString('base64')}#web-restore-${moduleNumber++}`;
   const ready = import(moduleUrl).then(async ({ usePlaybackSession }) => {
     function render() {
       globalThis.__yuquReactHarness.reset();
@@ -220,6 +222,66 @@ test('the remote playback clock respects speed, loop boundaries and stale sample
     assert.equal(harness.audio.paused, true);
     assert.deepEqual(harness.requests, []);
   } finally { Date.now = realNow; await harness?.cleanup(); }
+});
+
+test('continuous playback at a late chapter clears the old excerpt stop and return position', async () => {
+  const harness = await createHarness();
+  try {
+    await enterReplay(harness);
+    harness.audio.duration = 43200;
+    const startMs = 11 * 3600000 + 7250;
+    await harness.api.playHere('media-a', startMs);
+    await harness.settle();
+    assert.equal(harness.requests.at(-1).positionMs, startMs);
+    assert.equal(harness.audio.currentTime, startMs / 1000);
+    assert.equal(harness.api.returnPoint, null);
+    harness.audio.currentTime += 600;
+    harness.api.mediaChanged();
+    assert.equal(harness.audio.paused, false);
+  } finally { await harness.cleanup(); }
+});
+
+test('remembering the remote position respects speed, looping, staleness and episode changes without taking over', async () => {
+  const realNow = Date.now, now = Date.now();
+  Date.now = () => now;
+  let harness;
+  try {
+    harness = await createHarness();
+    const remote = snapshot({ revision: 2, generation: 2, ownerSessionId: 'phone', playbackSessionId: 'phone-session',
+      state: 'playing', positionMs: 237000, speed: 2, looping: true, updatedAt: new Date(now - 2000).toISOString() });
+    harness.emitPlayback(remote); await harness.settle();
+    assert.deepEqual(harness.api.captureMoment(), { mediaVersionId: 'media-b', title: remote.title, positionMs: 1000 });
+    harness.emitPlayback({ ...remote, revision: 3, updatedAt: new Date(now - 11000).toISOString() }); await harness.settle();
+    assert.equal(harness.api.captureMoment(), null);
+    harness.emitPlayback({ ...remote, revision: 4, generation: 3, mediaVersionId: 'different' });
+    assert.equal(harness.api.captureMoment(), null, 'an unrendered episode must not be captured');
+    assert.equal(harness.audio.paused, true);
+    assert.deepEqual(harness.requests, []);
+  } finally { Date.now = realNow; await harness?.cleanup(); }
+});
+
+test('remembering uses the local decoder clock and waits while switching to the cached audio', async () => {
+  const harness = await createHarness('moment-cache');
+  try {
+    await harness.api.playHere('media-a', 32000); await harness.settle();
+    harness.audio.currentTime = 37.25;
+    assert.equal(harness.api.captureMoment()?.positionMs, 37250);
+    assert.equal(harness.audio.paused, false);
+    harness.audio.seeking = true;
+    assert.equal(harness.api.captureMoment(), null);
+    harness.audio.seeking = false;
+    // Hold the replacement decoder before metadata so the cache handoff is observable.
+    harness.audio.load = () => { harness.audio.readyState = 0; };
+    const captureBeforeHandoff = harness.api.captureMoment;
+    harness.api.changeCacheEnabled(true); await harness.settle();
+    assert.equal(harness.api.busy, true);
+    assert.equal(captureBeforeHandoff(), null);
+    harness.audio.readyState = 3; harness.audio.emit('loadedmetadata'); await harness.settle();
+    assert.equal(harness.api.busy, false);
+    assert.equal(harness.api.captureMoment()?.positionMs, 37250);
+    assert.equal(harness.audio.paused, false);
+    assert.equal(harness.requests.length, 1, 'capturing or switching to cached audio cannot retake ownership');
+  } finally { await harness.cleanup(); }
 });
 
 test('web restore retries the frozen request across unknown outcomes', async t => {

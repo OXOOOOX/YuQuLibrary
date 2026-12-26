@@ -1,3 +1,4 @@
+import { requestCode } from './helpers/auth.mjs';
 import test, { before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -5,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
-import { requestCode, verifyCode } from '../packages/domain/src/auth.ts';
+import { verifyCode } from '../packages/domain/src/auth.ts';
 import { askChat, checkChat, chatPage, changeChat, claimChat, finishChat, bridgeSeen, RETRIEVAL_TASK_TYPE } from '../packages/domain/src/chat.ts';
 import { createSavedItem, listSavedItems } from '../packages/domain/src/knowledge.ts';
 import { removeLibraryMedia } from '../packages/domain/src/storage.ts';

@@ -4,13 +4,17 @@ import type { AccountSession } from '@yuqu/contracts';
 import { transaction } from './database.ts';
 import { AppError } from './errors.ts';
 import { emailAddress, invalid, object, uuid } from './validation.ts';
+import { consumeSendCaptcha } from './send-captcha.ts';
+export { requestSendCaptcha } from './send-captcha.ts';
 
 export type DeliverCode = (message: { email: string; challengeId: string; code: string }) => Promise<'local' | 'smtp'>;
 export const tokenDigest = (token: string) => createHash('sha256').update(token).digest('hex');
 const codeDigest = (secret: string, email: string, id: string, code: string) => createHmac('sha256', secret).update(JSON.stringify([email, id, code])).digest('hex');
 
 export async function requestCode(pool: Pool, secret: string, input: unknown, deliver: DeliverCode) {
-  const email = emailAddress(object(input).email);
+  const value = object(input);
+  const email = emailAddress(value.email);
+  await consumeSendCaptcha(pool, secret, email, value);
   const id = randomUUID();
   const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
   await transaction(pool, async db => {

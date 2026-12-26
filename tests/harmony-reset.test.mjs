@@ -15,6 +15,7 @@ function create(){
  const profile={user:{id:'u1',email:'a@example.com'},session:{id:'s1',deviceName:'鸿蒙手机',client:'harmony',expiresAt:new Date(now+86400000).toISOString()}};
  const player={state:{mediaVersionId:'fixture-pcm-v1',contentId:'yuqu-playback-check-v1',title:'样本',buffering:false,ready:true,busy:false,playerState:'paused',positionMs:0,durationMs:120000,rate:1,looping:false,backgroundActive:false,backgroundStatus:'未申请',foreground:true,error:'',events:[]},listeners:[],
  getSnapshot(){return {...this.state,events:[...this.state.events]};},subscribe(f){this.listeners.push(f);f(this.getSnapshot());return()=>this.listeners.splice(this.listeners.indexOf(f),1);},emit(){for(const f of this.listeners)f(this.getSnapshot());},
+ clearDiagnosticReports(){this.state.diagnosticIncidentId='';},
  setPlaybackPermission(f){this.permission=f;},cancelMediaLoading(){calls.push('cancel-load');},
  async loadMedia(contentId,mediaVersionId,title,base='',token=''){calls.push(['load',mediaVersionId,base]);Object.assign(this.state,{contentId,mediaVersionId,title,ready:true,positionMs:0,durationMs:mediaVersionId==='fixture-pcm-v1'?120000:240000,playerState:'prepared'});this.emit();},
  async loadFixture(){await this.loadMedia('yuqu-playback-check-v1','fixture-pcm-v1','样本');},
@@ -23,6 +24,7 @@ function create(){
  async setRate(r){calls.push(['rate',r]);this.state.rate=r;this.emit();},async setLooping(l){calls.push(['loop',l]);this.state.looping=l;this.emit();}};
  let handler=async(path,body)=>{
  if(path==='/api/library')return {items:[]};if(path==='/api/imports'&&!body)return {jobs:[]};
+ if(path==='/api/auth/send-captcha')return {captchaId:'captcha-1',prompt:'3 + 4 = ?',expiresIn:300};
  if(path==='/api/auth/request-code')return {challengeId:'c1',expiresIn:600,retryAfter:60,delivery:'local'};
  if(path==='/api/auth/verify-code')return {...profile,token:'secret-token'};
  if(path==='/api/auth/me')return profile;
@@ -44,7 +46,7 @@ function create(){
  const account=context.exports.AccountSync.getInstance();
  return {account,player,record,requests,streams,calls,profile,setHandler:f=>handler=f,initialHandler,setSnapshot:v=>snapshot=v,getSnapshot:()=>clone(snapshot),advance:ms=>now+=ms,getMax:()=>maxReports};
 }
-async function signIn(e){await e.account.initialize();await e.account.requestCode('http://127.0.0.1:3000','a@example.com');await e.account.verifyCode('http://127.0.0.1:3000','a@example.com','123456');await settle();}
+async function signIn(e){await e.account.initialize();await e.account.requestCaptcha('http://127.0.0.1:3000','a@example.com');await e.account.requestCode('http://127.0.0.1:3000','a@example.com','7');await e.account.verifyCode('http://127.0.0.1:3000','a@example.com','123456');await settle();}
 const checks=[];
 async function owning(){const e=create();e.setSnapshot({...e.getSnapshot(),revision:17,generation:6});await signIn(e);await e.account.takeover();await settle();assert.equal(e.account.getSnapshot().revision,20);assert.equal(e.account.getSnapshot().generation,7);return e;}
 const low=e=>({...e.getSnapshot(),revision:5,generation:2,sequence:0,positionMs:41000,state:'paused',ownerSessionId:'s1',playbackSessionId:'reset-p2'});

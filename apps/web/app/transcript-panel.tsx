@@ -260,7 +260,7 @@ export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable,
     <div className="transcript-heading"><p role="status" data-testid="transcript-status">{page ? job ? labels[job.status] : '验证音频不提供文稿' : '正在读取文稿…'}</p>
       <button className="text-button" disabled={!audioAvailable || !positionAvailable} aria-pressed={following && audioAvailable && positionAvailable}
         onClick={() => { if (following) pauseFollow(); else resumeFollow(); }}>{following && audioAvailable && positionAvailable ? '跟读中' : '跟随播放'}</button></div>
-    {job ? <p className="muted">文稿已到 {time(job.completedMs)} / {time(job.durationMs)} · {job.status === 'ready' ? '可选择整期提问' : '整期提问等待转写完成'} · 自动转写，内容可能有误</p> : null}
+    {job ? <p className="muted">文稿已到 {time(job.completedMs)} / {time(job.durationMs)} · {job.status === 'ready' ? '可选择整期提问' : '整期提问等待转写完成'} · {job.sourceLabel ?? '自动转写，内容可能有误'}</p> : null}
     <form className="search-form" onSubmit={event => { void find(event); }}><label className="field"><span>搜索本集已完成文稿</span><input aria-label="搜索文稿" value={query} maxLength={100} onChange={event => setQuery(event.target.value)} placeholder="输入关键词，如：长期主义" /></label>
       <button type="submit" disabled={searching || !query.trim() || !job?.completedMs}>{searching ? '搜索中…' : '搜索'}</button>{search && !contextHit ? <button type="button" onClick={() => { searchRequest.current?.abort(); setSearching(false); setSearch(null); searchReturn.current = null; }}>返回文稿</button> : null}</form>
     {error ? <p className="error" role="alert">{error}</p> : null}{notice ? <p className="muted" role="status">{notice}</p> : null}

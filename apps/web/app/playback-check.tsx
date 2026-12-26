@@ -33,6 +33,8 @@ function EmailLogin({ session }: { session: PlaybackSession }) {
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [challenge, setChallenge] = useState('');
+  const [captcha, setCaptcha] = useState<{ captchaId: string; prompt: string; expiresAt: number } | null>(null);
+  const [captchaAnswer, setCaptchaAnswer] = useState('');
   const [busy, setBusy] = useState(false);
   const [retryAt, setRetryAt] = useState(0);
   const [now, setNow] = useState(0);
@@ -40,15 +42,31 @@ function EmailLogin({ session }: { session: PlaybackSession }) {
   const [error, setError] = useState('');
   const [localDelivery, setLocalDelivery] = useState(false);
   const remaining = Math.max(0, Math.ceil((retryAt - now) / 1000));
+  const captchaReady = captcha !== null && now < captcha.expiresAt;
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
 
+  async function loadCaptcha() {
+    setCaptcha(null); setCaptchaAnswer('');
+    const result = await session.requestSendCaptcha(email.trim().toLowerCase());
+    setNow(Date.now());
+    setCaptcha({ captchaId: result.captchaId, prompt: result.prompt, expiresAt: Date.now() + result.expiresIn * 1000 });
+  }
+  async function refreshCaptcha() {
+    setBusy(true); setError('');
+    try { await loadCaptcha(); }
+    catch (error) { setError(error instanceof RequestError ? error.message : '简易验证码加载失败，请重试。'); }
+    finally { setBusy(false); }
+  }
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setBusy(true); setError('');
     try {
-      const result = await session.requestCode(email.trim().toLowerCase());
+      if (!captcha || Date.now() >= captcha.expiresAt) { await loadCaptcha(); return; }
+      const captchaId = captcha.captchaId;
+      setCaptcha(null); setCaptchaAnswer('');
+      const result = await session.requestCode(email.trim().toLowerCase(), captchaId, captchaAnswer.trim());
       setChallenge(result.challengeId); setCode(''); setNow(Date.now()); setRetryAt(Date.now() + result.retryAfter * 1000);
       setLocalDelivery(result.delivery === 'local');
       setNotice(result.delivery === 'local' ? '本地测试邮件已生成，可在本机测试收件箱查看。' : '验证码已发送，请查看邮箱。');
@@ -68,9 +86,14 @@ function EmailLogin({ session }: { session: PlaybackSession }) {
       <form className="login-row" onSubmit={send}>
         <label className="field"><span>邮箱</span><input type="email" autoComplete="email" required maxLength={254}
           aria-label="登录邮箱" placeholder="你的邮箱" value={email} disabled={busy}
-          onChange={event => { setEmail(event.target.value); setChallenge(''); setCode(''); setNotice(''); setError(''); }} /></label>
-        <button type="submit" disabled={busy || remaining > 0 || !email.trim()}>{remaining > 0 ? `${remaining} 秒后重发` : '发送验证码'}</button>
+          onChange={event => { setEmail(event.target.value); setChallenge(''); setCode(''); setCaptcha(null); setCaptchaAnswer(''); setNotice(''); setError(''); }} /></label>
+        {captchaReady ? <label className="field"><span>简易验证：{captcha.prompt}</span><input aria-label="简易验证码答案" inputMode="numeric"
+          autoComplete="off" pattern="[0-9]{1,2}" maxLength={2} required placeholder="输入计算结果" value={captchaAnswer} disabled={busy}
+          onChange={event => setCaptchaAnswer(event.target.value.replace(/\D/g, '').slice(0, 2))} /></label> : null}
+        {captchaReady ? <button type="button" className="text-button" disabled={busy} onClick={() => { void refreshCaptcha(); }}>换一题</button> : null}
+        <button type="submit" disabled={busy || remaining > 0 || !email.trim() || (captchaReady && !captchaAnswer)}>{remaining > 0 ? `${remaining} 秒后重发` : captchaReady ? '验证并发送' : '获取邮箱验证码'}</button>
       </form>
+      {captchaReady ? <p className="muted">先完成上面的简易验证，再发送邮箱验证码。题目 5 分钟内有效。</p> : null}
       {challenge ? <form className="login-row" onSubmit={verify}>
         <label className="field"><span>验证码</span><input aria-label="邮箱验证码" inputMode="numeric" autoComplete="one-time-code"
           pattern="[0-9]{6}" maxLength={6} required placeholder="6 位验证码" value={code} disabled={busy}
@@ -160,11 +183,11 @@ export function PlaybackCheck() {
       <h1>{session.snapshot?.title || PLAYBACK_FIXTURE.title}</h1>
       <audio ref={player} src="/audio/playback-check.wav" preload="metadata" loop
         onLoadedMetadata={() => session.mediaChanged()} onTimeUpdate={() => session.mediaChanged()}
-        onPlay={() => session.mediaChanged(true)} onPlaying={() => session.mediaChanged(true)}
+        onPlay={() => session.mediaChanged(true)} onPlaying={() => { session.mediaChanged(true); void session.cacheCurrentEpisode(); }}
         onPause={() => session.mediaChanged(true)} onEnded={() => session.mediaChanged(true)}
         onSeeked={() => session.mediaChanged(true)} onRateChange={() => session.mediaChanged(true)}
         onWaiting={() => session.mediaChanged(true)}
-        onError={() => session.setError('音频暂时无法加载，请重新点击播放；也可以检查连接后重试。')} />
+        onError={session.mediaError} />
       <input className="progress" type="range" min="0" max={view.duration} step="0.1" value={view.position}
         disabled={!session.canControl || session.busy} aria-label="播放进度" onChange={event => session.seek(Number(event.target.value))} />
       <div className="time"><span data-testid="playback-time">{formatTime(view.position)} / {formatTime(view.duration)}</span>
@@ -186,7 +209,12 @@ export function PlaybackCheck() {
         </select></label>
         <label className="loop"><input type="checkbox" checked={view.looping} disabled={!session.canControl || session.busy}
           onChange={event => session.setLooping(event.target.checked)} />循环</label>
+        {session.account ? <label className="loop"><input type="checkbox" checked={session.cacheEnabled}
+          disabled={session.busy} onChange={event => session.changeCacheEnabled(event.target.checked)} />播放时缓存本期音频</label> : null}
       </div>
+      {session.account && (session.cacheEnabled || session.cacheStatus) ? <div className="sync-status" role="status">
+        {session.cacheStatus || '播放时缓存不超过 100 MiB 的音频，换集或关闭此页后释放。更大的音频需联网收听。'}
+      </div> : null}
       {session.account ? <RememberMoment key={session.account.session.id} capture={session.captureMoment}
         available={!!session.snapshot && (session.own || !session.stale)} busy={session.busy}
         onSaved={() => setSavedRevision(value => value + 1)} /> : null}
@@ -208,7 +236,7 @@ export function PlaybackCheck() {
       playbackBusy={session.busy || !session.snapshot} play={async id => { await session.playHere(id); setReader(null); openSection('listen'); }}
       read={item => { setReader({ id: item.mediaVersionId, title: item.title, sessionId: session.account!.session.id, audioAvailable: item.audioAvailable }); openSection('listen'); setLocation(null); }}
       removed={async (id, mode) => {
-        session.clearReturnPoint(); setSavedRevision(value => value + 1);
+        session.removeCachedMedia(id); session.clearReturnPoint(); setSavedRevision(value => value + 1);
         setReader(previous => previous?.id !== id ? previous : mode === 'all' ? null : { ...previous, audioAvailable: false });
         await session.refreshPlayback();
       }} /></div>

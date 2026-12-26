@@ -1,3 +1,4 @@
+import { requestCode } from './helpers/auth.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -6,7 +7,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import pg from 'pg';
-import { requestCode, verifyCode } from '../packages/domain/src/auth.ts';
+import { verifyCode } from '../packages/domain/src/auth.ts';
 import { transaction } from '../packages/domain/src/database.ts';
 import { searchTranscript, resolveTranscriptSelection, createSavedItem, listSavedItems, updateSavedItem, deleteSavedItem } from '../packages/domain/src/knowledge.ts';
 import { removeLibraryMedia } from '../packages/domain/src/storage.ts';

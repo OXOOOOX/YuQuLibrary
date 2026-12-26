@@ -1,6 +1,6 @@
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
-import { preferences } from '@kit.ArkData';
+import { EpisodeLoader } from './EpisodeLoader';
 import { avSession } from '@kit.AVSessionKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -41,7 +41,7 @@ export interface PlaybackViewState {
   title: string;
   buffering: boolean;
   recovering: boolean;
-  cacheEnabled: boolean;
+  cacheBytes: number;
   cacheStatus: string;
   cachePercent: number;
   ready: boolean;
@@ -84,6 +84,14 @@ export class PlaybackService {
   private prepareTimer: number = -1;
   private sourceUrl: string = '';
   private sourceToken: string = '';
+  private stream?: PlaybackCacheDownload;
+  private loader?: EpisodeLoader;
+  // MediaKit looks up the ArkTS callbacks again on later reads and seeks.
+  // Hold both objects for the decoder's lifetime, including while paused.
+  private loaderDelegate?: media.MediaSourceLoader;
+  private mediaSource?: media.MediaSource;
+  private durationHint: number = 0;
+  private downloadRevision: number = 0;
   private pendingCache?: PlaybackCacheDownload;
   private playingCache?: PlaybackCacheDownload;
   private cachedSource?: media.AVFileDescriptor;
@@ -109,7 +117,7 @@ export class PlaybackService {
   private playbackAllowed: (() => boolean) | undefined = undefined;
   private state: PlaybackViewState = {
     mediaVersionId: 'fixture-pcm-v1', contentId: 'yuqu-playback-check-v1',
-    title: '两分钟播放验证音频', buffering: false, recovering: false, cacheEnabled: false, cacheStatus: 'idle', cachePercent: 0,
+    title: '两分钟播放验证音频', buffering: false, recovering: false, cacheBytes: 0, cacheStatus: 'idle', cachePercent: 0,
     ready: false, busy: false, playerState: 'idle', positionMs: 0,
     durationMs: 0, rate: 1, looping: false, backgroundActive: false,
     backgroundStatus: '未申请', foreground: true, error: '', diagnosticIncidentId: '', events: []
@@ -125,7 +133,7 @@ export class PlaybackService {
     return {
       mediaVersionId: this.state.mediaVersionId, contentId: this.state.contentId,
       title: this.state.title, buffering: this.state.buffering, recovering: this.state.recovering,
-      cacheEnabled: this.state.cacheEnabled, cacheStatus: this.state.cacheStatus, cachePercent: this.state.cachePercent,
+      cacheBytes: this.state.cacheBytes, cacheStatus: this.state.cacheStatus, cachePercent: this.state.cachePercent,
       ready: this.state.ready, busy: this.state.busy,
       playerState: this.state.playerState, positionMs: this.state.positionMs,
       durationMs: this.state.durationMs, rate: this.state.rate,
@@ -162,17 +170,9 @@ export class PlaybackService {
     this.recoveryAllowed = recover ?? check;
   }
 
-  setPlaybackCacheEnabled(enabled: boolean): void {
-    this.state.cacheEnabled = enabled;
-    if (!enabled) this.cancelPendingCache();
-    else if (this.state.playerState === 'playing') this.startCache();
+  cancelEpisodeDownload(): void {
+    this.cancelPendingCache();
     this.emit();
-    if (this.context === undefined) return;
-    try {
-      const store = preferences.getPreferencesSync(this.context, { name: 'playback' });
-      store.putSync('cacheCurrentEpisode', enabled);
-      void store.flush().catch(() => { this.log('本次设置已生效，设备未能保存偏好'); });
-    } catch (_error) { this.log('本次设置已生效，设备未能保存偏好'); }
   }
 
   initialize(context: common.UIAbilityContext): Promise<void> {
@@ -186,10 +186,6 @@ export class PlaybackService {
       }
       this.closing = false;
       this.context = context;
-      try {
-        const store = preferences.getPreferencesSync(context, { name: 'playback' });
-        this.state.cacheEnabled = store.getSync('cacheCurrentEpisode', false) === true;
-      } catch (_error) { this.state.cacheEnabled = false; }
       if (this.player !== undefined) {
         return;
       }
@@ -209,7 +205,7 @@ export class PlaybackService {
     this.clearPendingSeek();
     this.cancelRecovery();
     this.cancelPendingCache();
-    if (this.state.ready && this.playingCache === undefined) return;
+    if (this.state.ready && this.playingCache === undefined && this.stream === undefined) return;
     this.state.ready = false;
     ++this.lifecycleGeneration;
     this.finishPreparing(new Error('已取消音频加载'));
@@ -217,7 +213,7 @@ export class PlaybackService {
   }
 
   async loadMedia(contentId: string, mediaVersionId: string, title: string,
-    baseUrl: string = '', token: string = ''): Promise<void> {
+    baseUrl: string = '', token: string = '', durationMs: number = 0): Promise<void> {
     const fixture: boolean = mediaVersionId === 'fixture-pcm-v1' && contentId === 'yuqu-playback-check-v1';
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(mediaVersionId) || !/^[A-Za-z0-9_-]{1,100}$/.test(contentId)) {
       throw new Error('音频标识无效');
@@ -253,6 +249,7 @@ export class PlaybackService {
       this.assertLive(generation);
       this.sourceUrl = sourceUrl;
       this.sourceToken = token;
+      this.durationHint = durationMs;
       this.state.mediaVersionId = mediaVersionId;
       this.state.contentId = contentId;
       this.state.title = title.slice(0, 300);
@@ -291,7 +288,6 @@ export class PlaybackService {
         throw error as Error;
       }
       await this.syncSession();
-      this.startCache();
     });
   }
 
@@ -315,7 +311,7 @@ export class PlaybackService {
         if (generation !== this.lifecycleGeneration || this.player !== player || this.pendingSeek !== target) return;
         this.stopAtTrustedPosition(player, '跳转未获确认，已保留上次进度，可重新播放本期。');
       }, 15000);
-      try { player.seek(target, media.SeekMode.SEEK_CLOSEST); }
+      try { this.loader?.seek(); player.seek(target, media.SeekMode.SEEK_CLOSEST); }
       catch (error) { this.clearPendingSeek(); throw error as Error; }
       // seekDone supplies the actual position; do not invent a completed seek here.
     });
@@ -480,14 +476,31 @@ export class PlaybackService {
     }
   }
 
-  private setNetworkSource(player: media.AVPlayer): Promise<void> {
+  private async setNetworkSource(player: media.AVPlayer): Promise<void> {
+    const generation: number = this.lifecycleGeneration;
     const headers: Record<string, string> = { 'Authorization': `Bearer ${this.sourceToken}` };
     const source = media.createMediaSourceWithUrl(this.sourceUrl, headers);
+    if (this.context !== undefined && this.durationHint > 0 && typeof source.setMediaResourceLoaderDelegate === 'function') {
+      const cache: PlaybackCacheDownload = this.stream ?? new PlaybackCacheDownload();
+      this.stream = cache;
+      await cache.open(this.context.cacheDir, this.sourceUrl, this.sourceToken);
+      this.assertLive(generation);
+      if (this.stream !== cache) throw new Error('音频已切换');
+      this.state.cacheBytes = cache.size;
+      this.loader?.dispose();
+      this.loader = new EpisodeLoader(this.sourceUrl, cache, this.durationHint,
+        () => this.pendingSeek ?? this.state.positionMs, () => player.state === 'playing',
+        () => player.state === 'initialized' || player.state === 'idle');
+      this.loaderDelegate = this.loader.delegate();
+      source.setMediaResourceLoaderDelegate(this.loaderDelegate);
+      this.mediaSource = source;
+    }
     // Some system builds return void. Readiness comes from stateChange and prepare.
-    return Promise.resolve(player.setMediaSource(source, {}));
+    await Promise.resolve(player.setMediaSource(source, {}));
   }
 
   private cancelPendingCache(): void {
+    this.downloadRevision++;
     const pending = this.pendingCache;
     this.pendingCache = undefined;
     pending?.cancel();
@@ -498,28 +511,38 @@ export class PlaybackService {
     }
   }
 
-  private startCache(): void {
-    if (!this.state.cacheEnabled || !this.state.ready || this.state.playerState !== 'playing' ||
+  downloadEpisode(): void {
+    if (!this.state.ready || this.state.recovering ||
       this.context === undefined || !this.sourceUrl || this.closing || this.pendingCache || this.playingCache ||
       (this.playbackAllowed !== undefined && !this.playbackAllowed())) return;
-    const download = new PlaybackCacheDownload();
+    const download = this.stream ?? new PlaybackCacheDownload();
     this.pendingCache = download;
     this.state.cacheStatus = 'downloading';
     this.state.cachePercent = 0;
     this.emit();
-    void this.cacheCurrent(download, this.lifecycleGeneration, this.context.cacheDir);
+    void this.cacheCurrent(download, this.lifecycleGeneration, this.context.cacheDir, ++this.downloadRevision);
   }
 
-  private async cacheCurrent(download: PlaybackCacheDownload, generation: number, directory: string): Promise<void> {
+  private async cacheCurrent(download: PlaybackCacheDownload, generation: number, directory: string, revision: number): Promise<void> {
+    const shared: boolean = this.stream === download;
+    const active = (): boolean => this.pendingCache === download && revision === this.downloadRevision;
     let next: media.AVPlayer | undefined = undefined;
     let adopted = false;
     try {
       const source = await download.read(directory, this.sourceUrl, this.sourceToken, (percent: number) => {
-        if (this.pendingCache !== download) return;
+        if (!active()) return;
         this.state.cachePercent = Math.min(99, percent);
         this.emit();
       });
-      if (this.pendingCache !== download) return;
+      if (!active() || generation !== this.lifecycleGeneration || !this.state.ready ||
+        (this.playbackAllowed !== undefined && !this.playbackAllowed())) return;
+      if (this.stream === download) {
+        // The loader already has all blocks locally. No player swap, second
+        // decoder or reset of media session state is needed for offline seeks.
+        this.playingCache = download; this.cachedSource = source; adopted = true;
+        this.state.cacheStatus = 'ready'; this.state.cachePercent = 100;
+        return;
+      }
       const candidate = await media.createAVPlayer();
       next = candidate;
       if (this.pendingCache !== download) return;
@@ -536,9 +559,11 @@ export class PlaybackService {
     } finally {
       if (!adopted) {
         try { if (next !== undefined) await next.release(); } catch (_error) { /* The candidate was never published. */ }
-        try { download.close(); } catch (_error) { this.log('临时缓存文件关闭失败'); }
+        if (!shared) {
+          try { download.close(); } catch (_error) { this.log('临时缓存文件关闭失败'); }
+        }
       }
-      if (this.pendingCache === download) {
+      if (active()) {
         this.pendingCache = undefined;
         if (!adopted) { this.state.cacheStatus = 'failed'; this.state.cachePercent = 0; }
         this.emit();
@@ -717,14 +742,20 @@ export class PlaybackService {
       this.log(`倍速已生效：${this.state.rate}×`);
       void this.syncSession();
     });
-    player.on('bufferingUpdate', (infoType: media.BufferingInfoType, _value: number) => {
+    player.on('bufferingUpdate', (infoType: media.BufferingInfoType, value: number) => {
       if (!this.isCurrentPlayer(player, generation)) return;
+      if (infoType === media.BufferingInfoType.CACHED_DURATION) {
+        this.loader?.updateBuffer(value);
+        return;
+      }
       if (infoType === media.BufferingInfoType.BUFFERING_START) {
+        this.loader?.setBuffering(true);
         if (!this.state.buffering) this.diagnostics.record('buffer_start', this.state.positionMs);
         this.state.buffering = true;
         this.divergentSince = -1;
       }
       if (infoType === media.BufferingInfoType.BUFFERING_END) {
+        this.loader?.setBuffering(false);
         if (this.state.buffering) this.diagnostics.record('buffer_end', this.state.positionMs);
         this.state.buffering = false;
       }
@@ -739,6 +770,8 @@ export class PlaybackService {
       this.diagnostics.fail(this.state.positionMs, recover, error.code);
       this.failedPlayer = player;
       this.clearPendingSeek();
+      this.cancelPendingCache();
+      this.loader?.dispose();
       this.state.ready = false;
       this.state.buffering = false;
       this.state.playerState = 'error';
@@ -748,7 +781,6 @@ export class PlaybackService {
           rate: this.pendingRate ?? this.state.rate, looping: this.state.looping };
         this.recovery = point;
         this.state.recovering = true;
-        this.cancelPendingCache();
         this.state.error = '';
         this.log(`播放中断 (${error.code})，正在从上次位置重新连接`);
         this.scheduleRecovery(point);
@@ -816,6 +848,7 @@ export class PlaybackService {
   }
 
   private clearPendingSeek(): void {
+    this.loader?.seekDone();
     clearTimeout(this.seekTimer);
     this.seekTimer = -1;
     this.pendingSeek = undefined;
@@ -947,11 +980,13 @@ export class PlaybackService {
           candidate.on('seekDone', (time: number) => {
             if (!Number.isFinite(time) || Math.abs(time - point.positionMs) > 1500) { fail(new Error('未能恢复播放位置')); return; }
             confirmed = time;
+            this.loader?.seekDone();
             if (this.recoveryLive(point)) this.diagnostics.record('seek_done', time);
             done();
           });
           const target = Math.min(point.positionMs, candidate.duration);
           this.diagnostics.record('seek', target);
+          this.loader?.seek();
           candidate.seek(target, media.SeekMode.SEEK_CLOSEST);
         }, () => { candidate.off('seekDone'); }, true);
       }
@@ -974,7 +1009,7 @@ export class PlaybackService {
       await this.startBackgroundTask();
       check();
       if (candidate.state !== 'playing') throw new Error('播放器未能启动');
-      if (source === undefined && this.playingCache !== undefined) {
+      if (source === undefined && this.playingCache !== undefined && this.playingCache !== this.stream) {
         this.playingCache.close();
         this.playingCache = undefined;
         this.cachedSource = undefined;
@@ -997,7 +1032,6 @@ export class PlaybackService {
       this.bindPlayer(candidate, point.generation, true);
       this.log('已从中断位置继续播放');
       await this.syncSession();
-      this.startCache();
     } finally {
       const adopted = this.player === candidate;
       try {
@@ -1122,6 +1156,11 @@ export class PlaybackService {
 
   private async disposeResources(): Promise<void> {
     this.cancelPendingCache();
+    this.loader?.dispose(); this.loader = undefined;
+    this.loaderDelegate = undefined; this.mediaSource = undefined;
+    if (this.stream !== this.playingCache) this.stream?.close();
+    this.stream = undefined;
+    this.state.cacheBytes = 0;
     this.clearPendingSeek();
     this.confirmedSeekAt = -1;
     this.pendingRate = undefined;

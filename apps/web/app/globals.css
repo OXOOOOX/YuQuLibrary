@@ -46,6 +46,10 @@ h1 { font-size: 22px; letter-spacing: -.02em; font-weight: 600; margin: 0 0 16px
 .controls > .primary { min-width: 0; }
 .controls > button:not(.primary) { background: var(--surface-muted); border-color: transparent; }
 .playback-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; margin-top: 8px; font-size: 13px; }
+.episode-download { display: flex; flex: 1 0 auto; align-items: center; justify-content: flex-end; gap: 8px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.episode-download button { min-height: 44px; padding: 6px 12px; color: #365d7b; }
+.download-note { flex-basis: 100%; color: var(--muted); line-height: 1.6; margin-top: -8px; }
+@media (max-width: 480px) { .episode-download { flex-basis: 100%; justify-content: space-between; } }
 .primary { background: var(--text); color: white; border-color: var(--text); min-width: 80px; }
 .loop { display: flex; gap: 6px; align-items: center; color: #595959; font-size: 13px; }
 .empty { flex: 1; display: grid; place-content: center; text-align: center; min-height: 220px; }

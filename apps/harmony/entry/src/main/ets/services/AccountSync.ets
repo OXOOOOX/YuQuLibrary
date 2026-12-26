@@ -724,9 +724,9 @@ export class AccountSync {
         JSON.stringify(operation), lifecycle, syncEpoch);
       if (!this.syncLive(lifecycle, syncEpoch)) return;
       // A restore may have committed even if loading the response/media fails. Keep its original identity until aligned.
-      if (restore === undefined) this.pendingTakeover = undefined;
       if (reply.snapshot === undefined) throw new Error('接管响应缺少播放进度');
       this.applySnapshot(reply.snapshot);
+      if (restore === undefined) this.pendingTakeover = undefined;
       const snapshot: SyncedPlayback | undefined = this.snapshot;
       if (reply.accepted !== true || snapshot === undefined || snapshot.generation !== operation.expectedGeneration + 1 ||
         snapshot.ownerSessionId !== this.profile?.id || snapshot.playbackSessionId === null ||
@@ -743,7 +743,7 @@ export class AccountSync {
       await this.player.pause();
       this.assertControl(lifecycle, epoch);
       await this.player.loadMedia(snapshot.contentId, snapshot.mediaVersionId, snapshot.title ?? '鱼趣音频',
-        snapshot.mediaVersionId === 'fixture-pcm-v1' ? '' : this.baseUrl, this.token);
+        snapshot.mediaVersionId === 'fixture-pcm-v1' ? '' : this.baseUrl, this.token, snapshot.durationMs);
       this.assertControl(lifecycle, epoch);
       await this.waitReady(lifecycle, epoch, snapshot.mediaVersionId);
       const position: number = this.projectPosition(snapshot);
@@ -2373,8 +2373,15 @@ export class AccountSync {
     }
     if (this.controlGranted && (snapshot.ownerSessionId !== this.profile?.id ||
       snapshot.generation !== previous?.generation || snapshot.playbackSessionId !== previous?.playbackSessionId)) {
-      this.dropControl();
-      this.hint = '已切换到其他播放设备，本机已暂停';
+      // A same-episode citation/return also rotates the generation. Fence the
+      // old owner immediately, but keep its bytes until this local request is
+      // confirmed. A peer, reset, rejected request or different episode clears them.
+      const pending: TakeoverRequest | undefined = this.pendingTakeover;
+      const keepMedia: boolean = this.takeoverEpoch === this.syncEpoch && pending !== undefined &&
+        snapshot.ownerSessionId === this.profile?.id && snapshot.mediaVersionId === previous?.mediaVersionId &&
+        snapshot.mediaVersionId === pending.mediaVersionId && snapshot.generation === pending.expectedGeneration + 1;
+      this.dropControl(keepMedia);
+      if (!keepMedia) this.hint = '已切换到其他播放设备，本机已暂停';
     }
     // Acknowledgements advance metadata only; never seek an owner back to an old report position.
     if (this.ownsPlayback()) this.acknowledgedSequence = Math.max(this.acknowledgedSequence, snapshot.sequence);
@@ -2607,13 +2614,13 @@ export class AccountSync {
     }
   }
 
-  private dropControl(): void {
+  private dropControl(keepMedia: boolean = false): void {
     this.controlGranted = false;
     this.controlEpoch++;
     this.aligning = false;
     this.pendingReport = undefined;
     this.reportDirty = false;
-    this.player.cancelMediaLoading();
+    if (!keepMedia) this.player.cancelMediaLoading();
     this.pauseForSafety();
     this.updateNetworkPolicy();
   }

@@ -975,21 +975,32 @@ struct Index {
             .enabled(this.canControl())
             .onChange((enabled: boolean) => { void AccountSync.getInstance().setLooping(enabled); })
         }.width('100%')
-        Row() {
-          Text('播放时缓存本期音频').fontSize(14).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.viewState.cacheEnabled })
-            .id('playback-cache-toggle').accessibilityText('播放时缓存本期音频')
-            .selectedColor($r('app.color.yuqu_accent_ink'))
-            .onChange((enabled: boolean) => { PlaybackService.getInstance().setPlaybackCacheEnabled(enabled); })
-        }.width('100%')
-        Text('缓存会使用网络流量。关闭后停止下载，已缓存的本期仍可继续听。')
-          .fontSize(13).fontColor($r('app.color.yuqu_muted'))
+        if (this.account.loggedIn && this.account.mediaVersionId !== 'fixture-pcm-v1' && this.account.audioAvailable) {
+          if (this.account.owner && this.account.mediaVersionId === this.viewState.mediaVersionId && this.viewState.ready) {
+            Row({ space: 8 }) {
+              Text(this.viewState.cacheBytes > 0 ? this.formatBytes(this.viewState.cacheBytes) : '本期音频')
+                .layoutWeight(1).fontSize(14).fontWeight(FontWeight.Medium)
+              if (this.viewState.cacheStatus === 'downloading') {
+                Button('取消下载').quietAction().id('playback-download-cancel')
+                  .onClick(() => { PlaybackService.getInstance().cancelEpisodeDownload(); })
+              } else if (this.viewState.cacheStatus !== 'ready') {
+                Button(this.viewState.cacheStatus === 'failed' ? '重试下载' : '下载本期').quietAction().id('playback-download')
+                  .enabled(!this.account.busy && !this.viewState.recovering)
+                  .onClick(() => { PlaybackService.getInstance().downloadEpisode(); })
+              }
+            }.width('100%')
+            Text('按需在线播放。下载完成后本次可离线听，换集或退出登录后清理。')
+              .fontSize(13).fontColor($r('app.color.yuqu_muted'))
+          } else {
+            Text('在此设备播放后，可下载本期供离线收听。').fontSize(13).fontColor($r('app.color.yuqu_muted'))
+          }
+        }
         Text('网络中断后会尝试从原位置续播。来电或耳机断开后请手动继续播放。').fontSize(13).fontColor($r('app.color.yuqu_muted'))
       }
-      if (this.viewState.cacheStatus === 'ready' || (this.viewState.cacheEnabled && this.viewState.cacheStatus !== 'idle')) {
-        Text(this.viewState.cacheStatus === 'ready' ? '本期已缓存，可断网继续听' :
-          this.viewState.cacheStatus === 'failed' ? '本期缓存失败，继续收听需要联网' :
-          `正在缓存本期 ${this.viewState.cachePercent}% · 请保持联网`)
+      if (this.account.owner && this.account.mediaVersionId === this.viewState.mediaVersionId && this.viewState.cacheStatus !== 'idle') {
+        Text(this.viewState.cacheStatus === 'ready' ? '本期已下载，可断网继续听' :
+          this.viewState.cacheStatus === 'failed' ? '下载未完成，仍可在线收听' :
+          `正在下载本期 ${this.viewState.cachePercent}% · 请保持联网`)
           .id('playback-cache-status').fontSize(13).fontColor($r('app.color.yuqu_muted'))
       }
     }.padding(16).width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.yuqu_surface')).borderRadius(16)

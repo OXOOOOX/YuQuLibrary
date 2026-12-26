@@ -120,20 +120,26 @@ export function TranscriptPanel({ mediaVersionId, positionMs, positionAvailable,
   useEffect(() => {
     const current = ++scope.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let loaded = false;
     const load = async (retry = false) => {
-      if (document.hidden || activeRequest.current) return;
+      if (document.hidden || activeRequest.current || (loaded && !retry && navigator.onLine === false)) return;
       const controller = new AbortController(); activeRequest.current = controller; setBusy(true);
       try {
         const path = `/api/media/${encodeURIComponent(mediaVersionId)}/transcript`;
         const result = await knowledgeApi<TranscriptPage>(retry ? `${path}/retry` : `${path}?${atMs === null ? `after=${cursor}` : `at=${atMs}`}`, { method: retry ? 'POST' : 'GET', signal: controller.signal });
         if (scope.current !== current || controller.signal.aborted) return;
         if (result.mediaVersionId !== mediaVersionId || !Array.isArray(result.segments)) throw new Error('文稿响应无效，请重试。');
+        loaded = true;
         setError('');
         if (retry) { setSelection(null); setAtMs(null); setPrevious([]); setCursor(-1); }
         if (atMs !== null) { setCursor(result.pageCursor); setAtMs(null); }
         setPage(result);
       } catch (failure) {
-        if (scope.current === current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : '文稿读取失败，请稍后重试。');
+        if (scope.current === current && !controller.signal.aborted) {
+          if (failure instanceof TypeError) {
+            if (!loaded || retry) setError('文稿需要联网读取，请检查网络后重试。');
+          } else setError(failure instanceof Error ? failure.message : '文稿读取失败，请稍后重试。');
+        }
       } finally { if (activeRequest.current === controller) activeRequest.current = null; if (scope.current === current) setBusy(false); }
     };
     loadRef.current = load;

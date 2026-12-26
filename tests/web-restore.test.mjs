@@ -34,6 +34,7 @@ class FakeAudio {
   removeEventListener(name, listener) { this.listeners.set(name, (this.listeners.get(name) ?? []).filter(value => value !== listener)); }
   emit(name) { for (const listener of this.listeners.get(name) ?? []) listener(); }
   load() { this.readyState = 3; this.ended = false; }
+  removeAttribute(name) { if (name === 'src') this.src = ''; }
   async play() { this.paused = false; this.emit('playing'); }
   pause() { this.paused = true; this.emit('pause'); }
 }
@@ -120,8 +121,15 @@ function createHarness(mode) {
 
   let api;
   let mounted = false;
-  const code = mode === 'moment-cache' ? hookCode.replace("import('./episode-audio-cache')",
-    "Promise.resolve({ downloadEpisodeAudio: async () => new Blob(['audio']) })") : hookCode;
+  const code = hookCode.replace("import('./episode-audio-cache')", `Promise.resolve({
+    EpisodeAudio: class {
+      constructor(path) { this.path = path; this.size = 5; }
+      dispose() {}
+      async download(signal) { return this.audio.onDownload?.(this, signal) ?? new Blob(['audio']); }
+    },
+    maxDownloadBytes: 100 * 1024 * 1024,
+    openEpisode: async (store, audio) => { store.audio = audio; return store.path; }
+  })`);
   const moduleUrl = `data:text/javascript;base64,${Buffer.from(code).toString('base64')}#web-restore-${moduleNumber++}`;
   const ready = import(moduleUrl).then(async ({ usePlaybackSession }) => {
     function render() {
@@ -260,6 +268,35 @@ test('remembering the remote position respects speed, looping, staleness and epi
   } finally { Date.now = realNow; await harness?.cleanup(); }
 });
 
+test('explicit download follows a same-episode chapter jump but stops on switch or peer takeover', async () => {
+  const harness = await createHarness('chapter-download');
+  try {
+    const downloads = [];
+    harness.audio.onDownload = (store, signal) => new Promise((resolve, reject) => {
+      downloads.push({ store, signal });
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    await harness.api.playHere('media-a', 5000); await harness.settle();
+    assert.equal(downloads.length, 0);
+    void harness.api.downloadEpisode(); await harness.settle();
+    await harness.api.playHere('media-a', 35000); await harness.settle();
+    assert.equal(downloads.length, 2);
+    assert.ok(downloads[0].signal.aborted);
+    assert.equal(downloads[0].store, downloads[1].store);
+    assert.equal(harness.api.cachePhase, 'downloading');
+    await harness.api.playHere('media-b', 1000); await harness.settle();
+    assert.ok(downloads[1].signal.aborted);
+    assert.equal(downloads.length, 2);
+    assert.equal(harness.api.cachePhase, 'idle');
+    void harness.api.downloadEpisode(); await harness.settle();
+    harness.emitPlayback(snapshot({ revision: 99, generation: 99, ownerSessionId: 'phone', playbackSessionId: 'other' }));
+    await harness.settle();
+    assert.ok(downloads[2].signal.aborted);
+    assert.equal(harness.api.cachePhase, 'idle');
+    assert.equal(harness.audio.src, '');
+  } finally { await harness.cleanup(); }
+});
+
 test('remembering uses the local decoder clock and waits while switching to the cached audio', async () => {
   const harness = await createHarness('moment-cache');
   try {
@@ -273,7 +310,8 @@ test('remembering uses the local decoder clock and waits while switching to the 
     // Hold the replacement decoder before metadata so the cache handoff is observable.
     harness.audio.load = () => { harness.audio.readyState = 0; };
     const captureBeforeHandoff = harness.api.captureMoment;
-    harness.api.changeCacheEnabled(true); await harness.settle();
+    assert.equal(harness.api.cachePhase, 'idle');
+    void harness.api.downloadEpisode(); await harness.settle();
     assert.equal(harness.api.busy, true);
     assert.equal(captureBeforeHandoff(), null);
     harness.audio.readyState = 3; harness.audio.emit('loadedmetadata'); await harness.settle();

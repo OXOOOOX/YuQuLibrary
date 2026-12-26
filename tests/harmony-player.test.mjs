@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';import {readFile} from 'node:fs/promises';import vm from 'node:vm';
 import ts from 'typescript';
 import { randomUUID } from 'node:crypto';
-const services = ['DiagnosticReport', 'PlaybackService'];
+const services = ['DiagnosticReport', 'EpisodeLoader', 'PlaybackService'];
 const source = (await Promise.all(services.map(async name =>
   (await readFile(new URL(`../apps/harmony/entry/src/main/ets/services/${name}.ets`, import.meta.url), 'utf8'))
     .replace(/^import .*;$/gm, '')))).join('\n');
@@ -12,8 +12,9 @@ function create(clock = {}){
  const players=[],sessions=[],sources=[],logs=[];let nextPlan={},starts=0,stops=0,opened=0,closed=0;
  const downloads=[],settings=new Map();
  class PlaybackCacheDownload {
-  constructor(){this.transfer=deferred();this.closed=0;downloads.push(this);}
-  read(directory,url,token,onPercent){Object.assign(this,{directory,url,token,onPercent});return this.transfer.promise;}
+  constructor(){this.transfer=deferred();this.closed=0;this.reads=0;downloads.push(this);}
+  async open(directory,url,token){Object.assign(this,{directory,url,token,size:4096,mime:'audio/mpeg'});}
+  read(directory,url,token,onPercent){this.reads++;Object.assign(this,{directory,url,token,onPercent});return this.transfer.promise;}
   cancel(){this.cancelled=true;}
   close(){this.closed++;}
  }
@@ -23,7 +24,7 @@ function create(clock = {}){
  util:{generateRandomUUID:randomUUID},deviceInfo:{sdkApiVersion:20},
  bundleManager:{BundleFlag:{GET_BUNDLE_INFO_DEFAULT:0},getBundleInfoForSelfSync:()=>({versionName:'1.2.3'})},
  preferences:{getPreferencesSync:()=>({getSync:(key,fallback)=>settings.get(key)??fallback,putSync:(key,value)=>settings.set(key,value),flush:async()=>{}})},
- media:{createAVPlayer:async()=>{const p=new Player(nextPlan);nextPlan={};return p;},createMediaSourceWithUrl:(url,headers)=>{const src={url,headers};sources.push(src);return src;},SeekMode:{SEEK_CLOSEST:0},PlaybackSpeed:{SPEED_FORWARD_1_00_X:1,SPEED_FORWARD_1_25_X:1.25,SPEED_FORWARD_1_50_X:1.5,SPEED_FORWARD_2_00_X:2},BufferingInfoType:{BUFFERING_START:1,BUFFERING_END:2}},
+ media:{createAVPlayer:async()=>{const p=new Player(nextPlan);nextPlan={};return p;},createMediaSourceWithUrl:(url,headers)=>{const src={url,headers,setMediaResourceLoaderDelegate(loader){this.loader=loader;}};sources.push(src);return src;},SeekMode:{SEEK_CLOSEST:0},PlaybackSpeed:{SPEED_FORWARD_1_00_X:1,SPEED_FORWARD_1_25_X:1.25,SPEED_FORWARD_1_50_X:1.5,SPEED_FORWARD_2_00_X:2},BufferingInfoType:{BUFFERING_START:1,BUFFERING_END:2}},
  audio:{StreamUsage:{STREAM_USAGE_MUSIC:1},InterruptMode:{SHARE_MODE:1},InterruptHint:{INTERRUPT_HINT_PAUSE:1,INTERRUPT_HINT_STOP:2,INTERRUPT_HINT_RESUME:3},AudioStreamDeviceChangeReason:{REASON_OLD_DEVICE_UNAVAILABLE:1}},
  wantAgent:{OperationType:{START_ABILITY:1},WantAgentFlags:{UPDATE_PRESENT_FLAG:1},getWantAgent:async()=>({})},
  avSession:{createAVSession:async()=>{const s=new Session();sessions.push(s);return s;},PlaybackState:{PLAYBACK_STATE_PAUSE:1,PLAYBACK_STATE_PLAY:2,PLAYBACK_STATE_STOP:3}},
@@ -52,11 +53,11 @@ const checks=[];
  await e.player.play();
  const network=e.players.at(-1);
  assert.equal(e.downloads.length,0);
- e.player.setPlaybackCacheEnabled(true);
+ e.player.downloadEpisode();
  const download=e.downloads[0];
  assert.equal(network.state,'playing');
  assert.equal(e.player.getSnapshot().cacheStatus,'downloading');
- assert.equal(e.settings.get('cacheCurrentEpisode'),true);
+ assert.equal(e.settings.has('cacheCurrentEpisode'),false);
  await e.player.seek(53000);
  await e.player.setRate(1.5);
  await e.player.setLooping(true);
@@ -75,78 +76,134 @@ const checks=[];
  const session=e.sessions.at(-1);
  session.handlers.pause();await settle();assert.equal(local.state,'paused');
  session.handlers.seek(81000);await settle();assert.deepEqual(local.seeks,[53000,81000]);
- e.player.setPlaybackCacheEnabled(false);
+ e.player.cancelEpisodeDownload();
+ assert.equal(e.player.getSnapshot().cacheStatus,'ready');
  session.handlers.play();await settle();assert.equal(local.state,'playing');
  assert.equal(e.downloads.length,1);assert.equal(e.sources.length,1);
  e.player.cancelMediaLoading();await settle();
  assert.equal(local.released,true);assert.equal(download.closed,1);
  assert.equal(e.player.getSnapshot().cacheStatus,'idle');assert.equal(e.player.getSnapshot().ready,false);
  await e.player.release();
- checks.push('opt-in keeps network audio playing until a completed local source takes over at the current position, rate and loop; existing media card controls work offline, opt-out keeps this copy and loss of control releases it');
+ checks.push('manual download on direct playback keeps network audio playing until a completed local source takes over at the current position, rate and loop; existing media card controls work offline and loss of control releases the file');
 }
 {
  const e=create();e.settings.set('cacheCurrentEpisode',true);
  await e.player.initialize(e.ability);
- assert.equal(e.player.getSnapshot().cacheEnabled,true);
+ assert.equal(e.player.getSnapshot().cacheStatus,'idle');
  await e.player.loadMedia('content-a','media-a','A','https://fish.example.test','test-secret');
  assert.equal(e.downloads.length,0);
  await e.player.play();
+ assert.equal(e.downloads.length,0);
+ e.player.downloadEpisode();
  const network=e.players.at(-1), first=e.downloads[0], prepare=deferred();
  e.setPlan({prepare});
  first.transfer.resolve({fd:88,offset:0,length:4096});
  await settle();
  const cancelled=e.players.at(-1);
  assert.equal(network.state,'playing');
- e.player.setPlaybackCacheEnabled(false);
+ e.player.cancelEpisodeDownload();
  prepare.resolve();await settle();
  assert.equal(cancelled.released,true);assert.equal(first.closed,1);
  assert.equal(network.state,'playing');assert.equal(e.player.getSnapshot().cacheStatus,'idle');
- e.player.setPlaybackCacheEnabled(true);
+ e.player.downloadEpisode();
  const second=e.downloads[1];second.transfer.reject(new Error('disk full'));await settle();
  assert.equal(second.closed,1);assert.equal(e.player.getSnapshot().cacheStatus,'failed');
  assert.equal(network.state,'playing');assert.equal(e.player.getSnapshot().error,'');
- e.player.setPlaybackCacheEnabled(false);e.player.setPlaybackCacheEnabled(true);
+ e.player.downloadEpisode();
  const late=e.downloads[2];
  await e.player.loadFixture();late.onPercent(100);late.transfer.resolve({fd:99,offset:0,length:4096});await settle();
  assert.equal(late.cancelled,true);assert.equal(late.closed,1);
  assert.equal(e.player.getSnapshot().cacheStatus,'idle');
  assert.equal(e.player.getSnapshot().mediaVersionId,'fixture-pcm-v1');
  await e.player.release();
- checks.push('saved opt-in starts only after play; cancellation while the local decoder prepares, failed writes and a late switched-away download preserve playback or the newly selected track');
+ checks.push('legacy opt-in never starts an automatic download; cancellation while the local decoder prepares, failed writes and late responses preserve playback or the newly selected track');
 }
 {
- const cacheSource=(await readFile(new URL('../apps/harmony/entry/src/main/ets/services/PlaybackCache.ets',import.meta.url),'utf8')).replace(/^import .*;$/gm,'');
- const cacheCode=ts.transpileModule(cacheSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
- const chunkSize=2*1024*1024, size=chunkSize+13;
- function storage(response) {
-  const calls=[],destroyed=[],writes=[],closed=[],paths=[];
-  const context={exports:{},ArrayBuffer,Error,Number,Math,
-   fs:{OpenMode:{CREATE:1,TRUNC:2,READ_WRITE:4},openSync:()=>({fd:19}),unlinkSync:path=>paths.push(path),
-    write:async(fd,data)=>{assert.equal(fd,19);writes.push(data.byteLength);return data.byteLength;},closeSync:file=>closed.push(file.fd)},
-   http:{RequestMethod:{GET:'GET'},HttpDataType:{ARRAY_BUFFER:'buffer'},createHttp:()=>({
-    request:async(url,options)=>{calls.push({url,options});return response(options,calls.length-1);},destroy:()=>destroyed.push(true)})}};
-  vm.runInNewContext(cacheCode,context);
-  return {cache:new context.exports.PlaybackCacheDownload(),calls,destroyed,writes,closed,paths};
- }
- const reply=(start,end,total)=>({responseCode:206,header:{'content-range':`bytes ${start}-${end}/${total}`},result:new ArrayBuffer(end-start+1)});
- const e=storage((_options,i)=>i===0?reply(0,chunkSize-1,size):reply(chunkSize,size-1,size));
- const progress=[];
- const file=await e.cache.read('/private','https://fish.example.test/api/media/a','token',percent=>progress.push(percent));
- assert.equal(file.fd,19);assert.equal(file.length,size);
- assert.deepEqual(e.writes,[chunkSize,13]);assert.deepEqual(progress,[99,100]);
- assert.deepEqual(e.calls.map(({options})=>options.header.Range),[`bytes=0-${chunkSize-1}`,`bytes=${chunkSize}-${size-1}`]);
- assert.ok(e.calls.every(({url,options})=>url==='https://fish.example.test/api/media/a'&&options.maxRedirects===0&&options.header.Authorization==='Bearer token'));
- assert.deepEqual(e.paths,['/private/yuqu-listening-cache.tmp']);
- e.cache.close();assert.deepEqual(e.closed,[19]);assert.equal(e.destroyed.length,2);
- const maxFile=storage((_options,i)=>{if(i===1)throw new Error('stop after first range');return reply(0,chunkSize-1,1024**3);});
- await assert.rejects(maxFile.cache.read('/private','https://fish.example.test/api/media/a','token',()=>{}),/stop after first range/);
- assert.deepEqual(maxFile.writes,[chunkSize]);maxFile.cache.close();
- for(const bad of [{...reply(0,1,2),responseCode:200},reply(0,chunkSize-1,1024**3+1),{...reply(0,1,2),result:new ArrayBuffer(1)}]){
-  const invalid=storage(()=>bad);
-  await assert.rejects(invalid.cache.read('/private','https://fish.example.test/api/media/a','token',()=>{}));
-  invalid.cache.close();assert.equal(invalid.writes.length,0);assert.deepEqual(invalid.closed,[19]);
- }
- checks.push('the native cache reader validates and appends authenticated byte ranges, disables redirects, bounds the file to 1 GiB and rejects truncated or invalid responses before storing them');
+ const e=create();
+ await e.player.initialize(e.ability);
+ await e.player.loadMedia('content-a','media-a','A','https://fish.example.test','test-secret',240000);
+ const stream=e.downloads[0];
+ e.player.downloadEpisode();
+ assert.equal(e.player.getSnapshot().cacheStatus,'downloading');
+ e.players.at(-1).emit('error',{code:5400102});
+ stream.transfer.resolve({fd:88,offset:0,length:4096});await settle();
+ assert.equal(stream.cancelled,true);
+ assert.equal(e.player.getSnapshot().cacheStatus,'idle');
+ assert.equal(e.player.getSnapshot().ready,false);
+ await e.player.release();
+ checks.push('a terminal decoder failure while paused retires a manual download and ignores a late completion');
+}
+{
+ const e=create();
+ e.settings.set('cacheCurrentEpisode',true);
+ await e.player.initialize(e.ability);
+ const load=()=>e.player.loadMedia('content-a','media-a','A','https://fish.example.test','test-secret',240000);
+ await load();
+ const network=e.players.at(-1),stream=e.downloads[0];
+ assert.equal(typeof e.sources[0].loader.read,'function');
+ assert.equal(e.player.getSnapshot().cacheBytes,4096);
+ await e.player.play();await e.player.seek(35000);await e.player.pause();
+ assert.equal(stream.reads,0);
+ let owner=false;
+ e.player.setPlaybackPermission(()=>owner);
+ e.player.downloadEpisode();
+ assert.equal(stream.reads,0);
+ owner=true;
+ e.player.downloadEpisode();e.player.downloadEpisode();
+ assert.equal(stream.reads,1);
+ const lateProgress=stream.onPercent,first=stream.transfer;
+ e.player.cancelEpisodeDownload();
+ assert.equal(stream.cancelled,true);
+ assert.equal(stream.closed,0);
+ assert.equal(e.player.getSnapshot().cacheStatus,'idle');
+ stream.transfer=deferred();
+ e.player.downloadEpisode();
+ stream.onPercent(19);
+ lateProgress(95);
+ first.resolve({fd:88,offset:0,length:4096});await settle();
+ assert.equal(e.player.getSnapshot().cacheStatus,'downloading');
+ assert.equal(e.player.getSnapshot().cachePercent,19);
+ assert.equal(stream.closed,0);
+ stream.transfer.resolve({fd:88,offset:0,length:4096});await settle();
+ assert.equal(e.player.getSnapshot().cacheStatus,'ready');
+ assert.equal(e.player.getSnapshot().cachePercent,100);
+ assert.equal(e.players.at(-1),network);
+ assert.equal(network.state,'paused');
+ assert.equal(e.player.getSnapshot().positionMs,35000);
+ await load();await e.player.play();
+ assert.equal(e.sources.length,1);
+ assert.equal(e.downloads.length,1);
+ assert.equal(stream.reads,2);
+ e.player.cancelMediaLoading();await settle();
+ assert.equal(network.released,true);
+ assert.equal(stream.closed,1);
+ assert.equal(e.player.getSnapshot().cacheStatus,'idle');
+ assert.equal(e.player.getSnapshot().cacheBytes,0);
+ await e.player.release();
+ assert.equal(stream.closed,1);
+ checks.push('shared streaming source skips old preferences and non-owner requests, supports paused download, ignores duplicate clicks and stale callbacks, and releases once on loss of control');
+}
+{
+ const e=create();
+ await e.player.initialize(e.ability);
+ await e.player.loadMedia('content-a','media-a','A','https://fish.example.test','test-secret',240000);
+ const stream=e.downloads[0];
+ await e.player.play();e.player.downloadEpisode();
+ stream.transfer.reject(new Error('disk full'));await settle();
+ assert.equal(e.player.getSnapshot().cacheStatus,'failed');
+ assert.equal(e.players.at(-1).state,'playing');
+ assert.equal(stream.closed,0);
+ stream.transfer=deferred();e.player.downloadEpisode();
+ await e.player.loadMedia('content-b','media-b','B','https://fish.example.test','test-secret',240000);
+ stream.onPercent(100);stream.transfer.resolve({fd:88,offset:0,length:4096});await settle();
+ assert.equal(stream.cancelled,true);
+ assert.equal(stream.closed,1);
+ assert.equal(e.player.getSnapshot().mediaVersionId,'media-b');
+ assert.equal(e.player.getSnapshot().cacheStatus,'idle');
+ assert.equal(e.downloads[1].reads,0);
+ await e.player.release();
+ assert.equal(e.downloads[1].closed,1);
+ checks.push('a failed shared download keeps playback alive and switching episodes cancels its retry without adopting stale data');
 }
 async function playingEpisode() {
   const timers = new Map();
@@ -332,7 +389,7 @@ checks.push('the native HTTP 503/5411004 sequence retries candidate prepare 5400
 
 {
   const e = await playingEpisode();
-  e.player.setPlaybackCacheEnabled(true);
+  e.player.downloadEpisode();
   const download = e.downloads[0];
   download.transfer.resolve({ fd: 88, offset: 0, length: 4096 });
   await settle();

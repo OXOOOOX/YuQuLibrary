@@ -179,7 +179,7 @@ export function PlaybackCheck() {
     setReader({ id: source.mediaVersionId, title: source.title || reading?.title || session.snapshot?.title || '文稿', sessionId: session.account.session.id, audioAvailable: source.audioAvailable ?? documentAudio });
     setLocation(source); openSection('listen');
   };
-  const primaryLabel = session.account ? session.own && view.playing ? '暂停' : '在此设备播放' : view.playing ? '暂停' : '播放';
+  const primaryLabel = session.following ? '在此设备播放' : view.playing ? '暂停' : '播放';
 
   return <main className={session.account ? 'with-primary-nav' : undefined}
     onTouchStart={startBackSwipe} onTouchMove={event => trackBackSwipe(event)}
@@ -195,7 +195,7 @@ export function PlaybackCheck() {
       <h1>{session.snapshot?.title || PLAYBACK_FIXTURE.title}</h1>
       <audio ref={player} src="/audio/playback-check.wav" preload="metadata" loop
         onLoadedMetadata={() => session.mediaChanged()} onTimeUpdate={() => session.mediaChanged()}
-        onPlay={() => session.mediaChanged(true)} onPlaying={() => { session.mediaChanged(true); void session.cacheCurrentEpisode(); }}
+        onPlay={() => session.mediaChanged(true)} onPlaying={() => session.mediaChanged(true)}
         onPause={() => session.mediaChanged(true)} onEnded={() => session.mediaChanged(true)}
         onSeeked={() => session.mediaChanged(true)} onRateChange={() => session.mediaChanged(true)}
         onWaiting={() => session.mediaChanged(true)}
@@ -221,11 +221,24 @@ export function PlaybackCheck() {
         </select></label>
         <label className="loop"><input type="checkbox" checked={view.looping} disabled={!session.canControl || session.busy}
           onChange={event => session.setLooping(event.target.checked)} />循环</label>
-        {session.account ? <label className="loop"><input type="checkbox" checked={session.cacheEnabled}
-          disabled={session.busy} onChange={event => session.changeCacheEnabled(event.target.checked)} />播放时缓存本期音频</label> : null}
+        {session.account && session.snapshot?.mediaVersionId !== 'fixture-pcm-v1' ? <div className="episode-download">
+          {session.cacheBytes > 0 ? <>
+            <span>{session.cacheBytes >= 1024 ** 2 ? `${(session.cacheBytes / 1024 ** 2).toFixed(1)} MiB`
+              : `${Math.ceil(session.cacheBytes / 1024)} KiB`}</span>
+            {session.cachePhase === 'oversize' ? <span>超过 100 MiB，仅支持在线收听</span>
+              : session.cachePhase === 'ready' ? <span>已下载</span>
+              : session.cachePhase === 'downloading' ?
+                <button type="button" disabled={session.busy} onClick={session.cancelEpisodeDownload}>取消下载</button>
+                : <button type="button" disabled={session.busy || !session.own} onClick={() => void session.downloadEpisode()}>
+                  {session.cachePhase === 'failed' ? '重试下载' : '下载本期'}
+                </button>}
+          </> : <span>在此设备播放后，可下载本期供离线收听。</span>}
+        </div> : null}
+        {session.cachePhase === 'idle' && session.cacheBytes > 0 ?
+          <div className="download-note">按需在线播放。下载后本次可离线听，换集或关闭此页后释放。</div> : null}
       </div>
-      {session.account && (session.cacheEnabled || session.cacheStatus) ? <div className="sync-status" role="status">
-        {session.cacheStatus || '播放时缓存不超过 100 MiB 的音频，换集或关闭此页后释放。更大的音频需联网收听。'}
+      {session.account && session.cacheStatus ? <div className="sync-status" role="status">
+        {session.cacheStatus}
       </div> : null}
       {session.account ? <div className="player-shortcuts">
         <RememberMoment key={session.account.session.id} capture={session.captureMoment}

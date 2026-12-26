@@ -56,6 +56,22 @@ function create(){
 async function signIn(e){await e.account.initialize();await e.account.requestCaptcha('http://127.0.0.1:3000','a@example.com');await e.account.requestCode('http://127.0.0.1:3000','a@example.com','7');await e.account.verifyCode('http://127.0.0.1:3000','a@example.com','123456');await settle();}
 const checks=[];
 {
+ const e=create();await signIn(e);
+ await e.account.takeover();await settle();
+ const cancellations=()=>e.calls.filter(call=>call==='cancel-load').length;
+ const before=cancellations();
+ await e.account.takeover('fixture-pcm-v1',35000);await settle();
+ assert.equal(e.account.getSnapshot().owner,true);
+ assert.equal(cancellations(),before,'same-episode local handoff must not release playback blocks');
+ const current=e.getSnapshot();
+ const peer={...current,ownerSessionId:'s2',generation:current.generation+1,revision:current.revision+1,playbackSessionId:'other'};
+ e.streams[0].event({event:'playback',data:JSON.stringify(peer)});await settle();
+ assert.equal(e.account.getSnapshot().owner,false);
+ assert.equal(cancellations(),before+1);
+ e.account.release();
+ checks.push('same-episode local takeover retains blocks, peer ownership still cancels the media source');
+}
+{
  const e=create();await e.account.initialize();
  await e.account.requestCode('http://127.0.0.1:3000','a@example.com','7');
  assert.equal(e.requests.length,0);

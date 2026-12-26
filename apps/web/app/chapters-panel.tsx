@@ -111,7 +111,7 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
     let showingRequestedPage = page !== null && !focusPending.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
-      if (document.hidden || action.current) return;
+      if (document.hidden || action.current || (showingRequestedPage && navigator.onLine === false)) return;
       request.current?.abort(); const controller = new AbortController(); request.current = controller;
       setBusy(!showingRequestedPage);
       try {
@@ -139,7 +139,9 @@ export function ChaptersPanel({ mediaVersionId, audioAvailable, positionMs, play
       } catch (failure) {
         if (scope.current === current && !controller.signal.aborted) {
           focusPage.current = focusPending.current;
-          setError(failure instanceof Error ? failure.message : '章节读取失败，请重试。');
+          if (failure instanceof TypeError) {
+            if (!showingRequestedPage) setError('章节需要联网读取，请检查网络后重试。');
+          } else setError(failure instanceof Error ? failure.message : '章节读取失败，请重试。');
         }
       } finally {
         if (request.current === controller) {

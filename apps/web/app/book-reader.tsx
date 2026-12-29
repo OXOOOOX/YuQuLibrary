@@ -2,7 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ReadingProgress } from './book-progress';
+import { ProgressWrites, ReadingProgress } from './book-progress';
 import { readingSlots, readingWindow } from './book-window';
 import type { Book, BookChapter, BookNode, BookPosition } from '@yuqu/contracts';
 import { invalidCopy, pageSize, type openCopy } from './book-copy';
@@ -71,26 +71,27 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
   const [slices, setSlices] = useState<Slice[]>([]);
   const [current, setCurrent] = useState(book.progress?.chapterIndex ?? 0);
   const [directory, setDirectory] = useState(false);
-  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const [size, setSize] = useState(18), [speed, setSpeed] = useState(0);
   const [progress] = useState(() => new ReadingProgress(book.progress ?? undefined));
-  const failed = useRef<BookPosition | undefined>(undefined);
+  const [writes] = useState(() => new ProgressWrites());
   const center = useRef(-1), saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const queue = useRef(Promise.resolve()), position = useRef<BookPosition | undefined>(undefined);
   const live = useRef(false);
-  function save() {
+  function save(retry = false) {
     clearTimeout(saveTimer.current);
-    const next = position.current;
-    if (!next) return queue.current;
-    position.current = undefined;
-    queue.current = queue.current.then(async () => {
-      if (!live.current) return;
-      await persist(next, AbortSignal.timeout(8000));
-      failed.current = undefined;
-    }).catch(() => {
-      if (live.current) { failed.current = next; setError('阅读进度未保存，请检查网络后重试。'); }
-    });
-    return queue.current;
+    return writes.flush(async next => {
+      if (live.current) await persist(next, AbortSignal.timeout(8000));
+    }, failed => { if (live.current) setSaveError(failed); }, retry);
+  }
+  async function back() {
+    setSpeed(0);
+    if (writes.needsRetry) {
+      if (window.confirm('阅读进度未保存。确定放弃本次进度并返回书架？取消可留在当前位置重试。')) close();
+      return;
+    }
+    await save();
+    if (live.current && !writes.unsaved) close();
   }
   const pinned = useRef<{ node: HTMLElement; ratio: number; width: number; height: number } | null>(null);
   function restoreLayout() {
@@ -139,7 +140,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     const at = locationOf(anchor), number = Number(anchor.dataset.slice);
     setCurrent(at.chapterIndex);
     if (progress.observe(at, viewport.scrollTop, source)) {
-      position.current = at;
+      writes.move(at);
       clearTimeout(saveTimer.current); saveTimer.current = setTimeout(save, 350);
     }
     if (Math.abs(center.current - number) >= 2 && !pending.current) void load(number);
@@ -167,7 +168,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       }
       rendered.current = next;
       center.current = number;
-      flushSync(() => { setSlices(next); if (target) setDirectory(false); setError(''); });
+      flushSync(() => { setSlices(next); if (target) setDirectory(false); setLoadError(false); });
       if (target) {
         pinned.current = null;
         const element = viewport.querySelector<HTMLElement>('[data-chapter="' + target.chapterIndex + '"][data-offset="' + target.offset + '"]');
@@ -181,7 +182,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       const latest = range(number);
       if (latest.start !== start || latest.end !== end) reflow();
     } catch {
-      if (!signal.aborted) { setError(invalidCopy); setSpeed(0); resizing.current = false; pending.current = null; }
+      if (!signal.aborted) { setLoadError(true); setSpeed(0); resizing.current = false; pending.current = null; }
     }
   }
   function jump(at: BookPosition, selected = false) {
@@ -217,7 +218,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
   const context = chapter.path?.slice(0, -1).map(n => n.title).join(' / ') || chapter.volume;
   return <section className="book-reader" aria-label="书籍阅读">
     <div className="book-tools">
-      <button onClick={async () => { setSpeed(0); await save(); close(); }}>返回书架</button>
+      <button onClick={() => void back()}>返回书架</button>
       <strong>{book.title}</strong>
       <button aria-expanded={directory} onClick={() => setDirectory(!directory)}>{directory ? '收起目录' : '目录'}</button>
     </div>
@@ -231,10 +232,8 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       <select aria-label="滚动速度" value={speed} onChange={e => setSpeed(Number(e.target.value))}>
         <option value="0">手动滚动</option><option value="16">慢速</option><option value="32">中速</option><option value="56">快速</option></select>
     </div>
-    {error ? <p role="alert" className="error">{error} <button onClick={() => {
-      if (error === invalidCopy) jump({ chapterIndex: current, offset: 0 });
-      else { setError(''); position.current ??= failed.current; void save(); }
-    }}>重试</button></p> : null}
+    {loadError ? <p role="alert" className="error">{invalidCopy} <button onClick={() => jump({ chapterIndex: current, offset: 0 })}>重试</button></p> : null}
+    {saveError ? <p role="alert" className="error">阅读进度未保存。可重试或返回书架时放弃本次进度。 <button onClick={() => void save(true)}>重试</button></p> : null}
     <div className="book-view">
       {directory ? <BookDirectory chapters={chapters} current={current} jump={chapterIndex => jump({ chapterIndex, offset: 0 }, true)} /> : null}
       <div ref={box} tabIndex={0} aria-label="连续正文" className="book-paper" style={{ fontSize: size }}

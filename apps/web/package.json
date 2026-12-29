@@ -13,6 +13,7 @@
   "dependencies": {
     "@yuqu/contracts": "0.1.0",
     "@yuqu/domain": "^0.1.0",
+    "busboy": "1.6.0",
     "next": "16.4.6",
     "nodemailer": "^10.6.0",
     "react": "19.3.1",

@@ -10,6 +10,7 @@
     "./errors": "./src/errors.ts",
     "./validation": "./src/validation.ts",
     "./library": "./src/library.ts",
+    "./books": "./src/books.ts",
     "./media-limits": "./src/media-limits.ts",
     "./remote": "./src/remote.ts",
     "./transcripts": "./src/transcripts.ts",
@@ -24,6 +25,8 @@
   "dependencies": {
     "fast-xml-parser": "5.12.1",
     "ipaddr.js": "2.5.0",
-    "music-metadata": "12.5.0"
+    "music-metadata": "12.5.0",
+    "saxes": "6.0.0",
+    "yauzl": "3.4.0"
   }
 }

@@ -23,7 +23,10 @@ export function sessionToken(request: Request): { token: string; bearer: boolean
 export async function currentAccount(request: Request, write = false) {
   const { token, bearer } = sessionToken(request);
   checkOrigin(request, write && !bearer);
-  return authenticate(database(), token);
+  const account = await authenticate(database(), token);
+  const expected = request.headers.get('x-yuqu-session');
+  if (expected !== null && expected !== account.session.id) throw new AppError(401, 'UNAUTHENTICATED', '登录已变化，请刷新页面。');
+  return account;
 }
 export function sessionCookie(token: string, clear = false): string {
   return `yuqu_session=${clear ? '' : token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${clear ? 0 : 30 * 24 * 60 * 60}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`;

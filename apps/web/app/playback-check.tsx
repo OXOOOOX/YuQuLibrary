@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type FormEvent, type TouchEvent } from 're
 import { PLAYBACK_FIXTURE } from '@yuqu/contracts';
 import { ConnectionProbe } from './connection-probe';
 import { RequestError, usePlaybackSession } from './use-playback-session';
+import { BookPanel } from './book-panel';
 import { LibraryPanel } from './library-panel';
 import { TranscriptPanel } from './transcript-panel';
 import type { ChapterNavigation } from './chapters-panel';
@@ -127,7 +128,7 @@ export function PlaybackCheck() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [reader, setReader] = useState<{ id: string; title: string; sessionId: string; audioAvailable: boolean } | null>(null);
   const [section, setSection] = useState<'library' | 'listen' | 'chat'>('listen');
-  const [libraryView, setLibraryView] = useState<'items' | 'saved'>('items');
+  const [libraryView, setLibraryView] = useState<'items' | 'saved' | 'books'>('items');
   const [selection, setSelection] = useState<{ mediaVersionId: string; sessionId: string; value: QuestionSelection } | null>(null);
   const [location, setLocation] = useState<SourceLocation | null>(null);
   const [savedRevision, setSavedRevision] = useState(0);
@@ -191,7 +192,7 @@ export function PlaybackCheck() {
     {!session.account && !session.loading ? <EmailLogin session={session} /> : null}
     {session.account ? <nav className="section-tabs primary-nav" aria-label="主导航">{([['library', '资料库'], ['listen', '收听'], ['chat', '对话']] as const).map(([id, title]) =>
       <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => openSection(id)}>{title}</button>)}</nav> : null}
-    <section ref={playerBar} className="player persistent-player" aria-label="播放器">
+    <section hidden={section === 'library' && libraryView === 'books' && !view.playing} ref={playerBar} className="player persistent-player" aria-label="播放器">
       <h1>{session.snapshot?.title || PLAYBACK_FIXTURE.title}</h1>
       <audio ref={player} src="/audio/playback-check.wav" preload="metadata" loop
         onLoadedMetadata={() => session.mediaChanged()} onTimeUpdate={() => session.mediaChanged()}
@@ -268,8 +269,10 @@ export function PlaybackCheck() {
     {session.account ? <div hidden={section !== 'library'} className="library-detail">
       <nav className="section-tabs" aria-label="资料库分类">
         <button aria-pressed={libraryView === 'items'} onClick={() => setLibraryView('items')}>节目</button>
+        <button aria-pressed={libraryView === 'books'} onClick={() => setLibraryView('books')}>书籍</button>
         <button aria-pressed={libraryView === 'saved'} onClick={() => setLibraryView('saved')}>收藏</button>
       </nav>
+      {section === 'library' && libraryView === 'books' ? <BookPanel key={session.account.session.id} account={session.account} /> : null}
       <div hidden={libraryView !== 'items'}><LibraryPanel key={session.account.session.id} visible={section === 'library' && libraryView === 'items'} currentMediaId={session.snapshot?.mediaVersionId}
       playbackBusy={session.busy || !session.snapshot} play={async id => { await session.playHere(id); setReader(null); openSection('listen'); }}
       read={item => { setReader({ id: item.mediaVersionId, title: item.title, sessionId: session.account!.session.id, audioAvailable: item.audioAvailable }); openSection('listen'); setLocation(null); }}

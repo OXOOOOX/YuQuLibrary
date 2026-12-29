@@ -316,3 +316,52 @@ mark { background: #fff1ba; color: inherit; border-radius: 2px; }
   .persistent-player .controls button, .persistent-player select { padding: 7px 8px; font-size: 12px; }
   .saved-card { padding: 12px; }
 }
+
+/* Private text books share the library controls, separate from audio playback. */
+.book-panel, .book-reader, .book-form, .book-form input, .book-panel .library-content { min-width: 0; overflow-wrap: anywhere; }
+.book-panel .library-heading > div { flex: 1; }
+.book-panel .library-heading h2 { margin-bottom: 5px; }
+.book-form { padding: 18px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+.book-form input { width: 100%; }
+.book-form input::file-selector-button { padding: 6px 10px; margin-right: 12px; border: none; border-radius: 6px; color: #365d7b; background: var(--accent-soft); cursor: pointer; }
+.book-empty { padding: 40px 18px; text-align: center; }
+.book-empty .muted { margin: 10px auto; max-width: 28em; }
+.book-private, .book-state { font-size: 13px; color: #365d7b; }
+.book-panel progress { accent-color: var(--focus); max-width: 110px; }
+.book-tree { overflow: auto; max-height: 35dvh; margin-top: 10px; overscroll-behavior: contain; }
+.book-tree ul { padding: 0; margin: 0; list-style: none; }
+.book-tree ul ul { margin-left: clamp(6px, 1.8vw, 14px); padding-left: clamp(4px, 1vw, 6px); border-left: 1px solid var(--border); }
+.book-tree li > button, .book-tree li > span { padding-inline-start: 53px; }
+.book-branch > * { min-width: 0; }
+.book-tree li { font-size: 14px; line-height: 1.7; }
+.book-branch { display: flex; align-items: center; gap: 4px; font-weight: 600; }
+.book-tree button, .book-tree span { display: inline-block; width: 100%; padding: 7px; text-align: start; border: none; overflow-wrap: anywhere; }
+.book-tree .book-branch button[aria-expanded] { flex: 0 0 42px; display: grid; place-items: center; background: transparent; color: #365d7b; }
+.book-tree button { min-height: 44px; }
+.book-tree li li { min-width: 0; }
+.book-tree small { font-weight: 400; color: var(--muted); margin-left: 10px; }
+.book-tree button[aria-current], .book-tree button:hover, .book-tree .book-branch button[aria-expanded]:hover { background: var(--accent-soft); color: #365d7b; }
+@media (max-width: 360px) {
+  .book-tree ul ul { margin-left: 4px; padding-left: 3px; }
+  .book-tools { gap: 4px; }
+  .book-reader .book-tools select, .book-reader .book-tools button { padding: 7px 4px; }
+}
+main:has(.book-reader) { height: 100dvh; padding: 12px 16px max(12px, env(safe-area-inset-bottom)); }
+main:has(.book-reader) > :not(.library-detail), .library-detail:has(.book-reader) > nav { display: none; }
+.library-detail:has(.book-reader) { height: 100%; min-height: 0; grid-template-rows: minmax(0,1fr); }
+.book-reader { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.book-location { flex: 1; min-width: 0; font-size: 12px; line-height: 1.7; }
+.book-location span { display: block; }
+.book-location span:first-child { color: #365d7b; }
+.book-tools { display: flex; align-items: center; gap: 8px; }
+.book-tools strong, .book-tools span { flex: 1; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.book-tools strong { text-align: center; font-size: 15px; }
+.book-tools button, .book-tools select { padding: 8px; font-size: 13px; min-height: 40px; }
+.book-view { position: relative; flex: 1; min-height: 0; }
+.book-view .book-tree { position: absolute; inset: 0; max-height: none; margin: 0; z-index: 2; background: var(--surface); padding: 12px; border-radius: 10px; }
+.book-paper { background: var(--surface); padding: 0 clamp(12px, 4vw, 38px); height: 100%; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; border-radius: 12px; line-height: 1.95; }
+.book-paper h2 small { white-space: pre-wrap; display: block; font: 500 .7em/2 sans-serif; color: #365d7b; }
+.book-paper h2 { font-size: 1.16em; margin: 0; padding: 1.2em 0 .55em; }
+.book-paper p { margin: 0; padding: .38em 0; white-space: pre-wrap; font-family: "Songti SC", "SimSun", serif; }
+.book-end { height: calc(100% - 56px); padding: 30px 0; text-align: center; color: var(--muted); font-size: 14px; }
+@media (max-width: 600px) { .book-form { padding: 12px; } main:has(.book-reader) { padding: 8px 10px max(8px, env(safe-area-inset-bottom)); } }

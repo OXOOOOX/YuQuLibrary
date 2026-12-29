@@ -1,5 +1,6 @@
 export type BookFormat = 'txt' | 'epub';
-export interface BookChapter { index: number; title: string; volume: string | null; paragraphCount: number }
+export interface BookNode { id: string; title: string; kind: 'volume' | 'part' | 'chapter' | 'section'; index: number }
+export interface BookChapter { path?: BookNode[]; index: number; title: string; volume: string | null; paragraphCount: number }
 export interface BookProgress { chapterIndex: number; offset: number; updatedAt: string }
 export interface BookInfo {
   title: string;

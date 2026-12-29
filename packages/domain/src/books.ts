@@ -23,11 +23,13 @@ const asBook = (keys: BookKeys, row: QueryResultRow): Book => ({
   chapterCount: row.chapter_count, paragraphCount: row.paragraph_count, createdAt: row.created_at.toISOString(),
   progress: row.read_at ? { chapterIndex: row.chapter_index, offset: row.paragraph_offset, updatedAt: row.read_at.toISOString() } : null
 });
-const asChapter = (keys: BookKeys, row: QueryResultRow): BookChapter => ({
-  index: row.chapter_index, title: keys.open(row.book_id, 'chapter/' + row.chapter_index, row.title),
-  volume: row.volume === null ? null : keys.open(row.book_id, 'volume/' + row.chapter_index, row.volume),
-  paragraphCount: row.paragraph_count
-});
+function asChapter(keys: BookKeys, row: QueryResultRow): BookChapter {
+  const value = keys.open(row.book_id, 'chapter/' + row.chapter_index, row.title);
+  // V1 titles never contain NUL. Keep existing encrypted books readable as-is.
+  const label = value.startsWith('\0') ? JSON.parse(value.slice(1)) : { title: value };
+  return { ...label, index: row.chapter_index, paragraphCount: row.paragraph_count,
+    volume: row.volume === null ? null : keys.open(row.book_id, 'volume/' + row.chapter_index, row.volume) };
+}
 
 interface Upload { title: string; format: BookFormat; bytes: Buffer }
 function identity(profile: AccountSession, upload: Upload, secret: string) {
@@ -76,7 +78,7 @@ export async function importBook(pool: Pool, profile: AccountSession, upload: Up
       [id, user, hashes[0], keys.seal(id, 'title', title), upload.format, data.volumeCount, data.chapters.length, data.paragraphCount]);
     await db.query(`INSERT INTO yuqu.book_chapters SELECT $1, c."index", c.title, c.volume, c."paragraphCount"
       FROM json_to_recordset($2::json) AS c("index" int,title text,volume text,"paragraphCount" int)`,
-      [id, JSON.stringify(data.chapters.map(c => ({ ...c, title: keys.seal(id, 'chapter/' + c.index, c.title),
+      [id, JSON.stringify(data.chapters.map(c => ({ ...c, title: keys.seal(id, 'chapter/' + c.index, '\0' + JSON.stringify({ title: c.title, path: c.path })),
         volume: c.volume === null ? null : keys.seal(id, 'volume/' + c.index, c.volume) })))]);
     // Bound parameters and SQL work for both many short chapters and one very long chapter.
     let batch: [number, number, string][] = [], chars = 0;

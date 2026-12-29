@@ -1,4 +1,4 @@
-import type { BookChapter } from '@yuqu/contracts';
+import type { BookChapter, BookNode } from '@yuqu/contracts';
 import { AppError } from './errors.ts';
 
 export const MAX_FILE = 12 * 1024 * 1024;
@@ -21,10 +21,17 @@ export class Manuscript {
   volumeCount = 0;
   private bytes = 0;
 
-  section(title: string, volume: string | null = null) {
+  private nodeId = 0;
+  private directoryBytes = 0;
+  node(title: string, kind: BookNode['kind']): BookNode {
+    if (!title.trim() || title.length > 512) throw badBook('卷章标题应为 1 至 512 个字符。');
+    return { id: String(++this.nodeId), index: this.chapters.length, title, kind };
+  }
+  section(title: string, volume: string | null = null, path = [this.node(title, 'chapter')]) {
+    if (path.length > 16 || (this.directoryBytes += Buffer.byteLength(JSON.stringify(path))) > 4 * 1024 * 1024) throw tooLarge();
     if (this.chapters.length >= 3000) throw tooLarge();
     if (!title.trim() || title.length > 512 || (volume && volume.length > 512)) throw badBook('卷章标题应为 1 至 512 个字符。');
-    this.chapters.push({ title, volume, index: this.chapters.length, paragraphCount: 0 });
+    this.chapters.push({ title, volume, path, index: this.chapters.length, paragraphCount: 0 });
     this.bodies.push([]);
   }
   paragraph(text: string) {
@@ -38,20 +45,29 @@ export class Manuscript {
   }
 }
 
-const explicit = /^(#{1,2}) +(.+)$/u;
-const common = /^(?:第[零〇一二三四五六七八九十百千万两0-9０-９]+([卷章节部回篇])|序章|序言|前言|楔子|尾声|终章|后记)(?:[\s:：·、—-].*)?$/u;
+const explicit = /^(#{1,6}) +(.+)$/u;
+const common = /^(?:第[零〇一二三四五六七八九十百千万两0-9０-９]+([卷章节部回篇])|序章|序言|前言|楔子|尾声|终章|后记|附录)(?:[\s:：·、—-].*)?$/u;
 // An unmarked part caption immediately before ## belongs to that chapter.
 // Require a short title without sentence punctuation. Never infer a new chapter.
 const partCaption = /^(?:[上中下]部|第[零〇一二三四五六七八九十百千万两0-9０-９]+部)(?:[ \t　]+[\p{L}\p{N}·]{1,24})?$/u;
+const numberedPart = /^(第[零〇一二三四五六七八九十百千万两0-9０-９]+部)(?:[ \u00a0　]+(?=\S)|$)/u;
+const closing = /^(?:尾声|后记|附录|终章)(?:[\s:：·、—-]|$)/u;
 export function parseText(bytes: Buffer) {
   const text = utf8(bytes);
-  const marked = /^#{1,2} +[^\r\n\s]/mu.test(text);
+  const marked = /^#{1,6} +[^\r\n\s]/mu.test(text);
   const book = new Manuscript();
-  let volume: string | null = null;
-  let pending = false, caption = '';
+  const levels = new Map<number, BookNode>();
+  let pending = 0, caption = '', lead = '';
+  function materialize() {
+    if (pending) {
+      const path = [...levels.values()];
+      book.section(path.at(-1)!.title, levels.get(1)?.title ?? null, path);
+      pending = 0;
+    } else if (!book.chapters.length) book.section(marked ? '卷首' : '正文');
+    if (lead) { book.paragraph(lead); lead = ''; }
+  }
   function append(line: string) {
-    if (pending || !book.chapters.length) book.section(volume ?? (marked ? '卷首' : '正文'), volume);
-    pending = false;
+    materialize();
     book.paragraph(line);
   }
   for (const match of text.matchAll(/[^\r\n]+/gu)) {
@@ -62,22 +78,30 @@ export function parseText(bytes: Buffer) {
       append(caption);
       caption = '';
     }
-    if (heading) {
-      const name = marked ? heading[2].trim() : heading[0];
-      if (marked ? heading[1] === '#' : ['卷', '部', '篇'].includes(heading[1])) {
-        if (pending) book.section(volume!, volume);
-        book.volumeCount++;
-        volume = name;
-        pending = true;
-      } else {
-        book.section(name, volume);
-        if (caption) { book.paragraph(caption); caption = ''; }
-        pending = false;
-      }
-    } else if (marked && line.length <= 64 && partCaption.test(line.trim())) caption = line;
-    else append(line);
+    if (!heading) {
+      if (marked && line.length <= 64 && partCaption.test(line.trim())) caption = line;
+      else append(line);
+      continue;
+    }
+    const name = marked ? heading[2].trim() : heading[0];
+    const depth = marked ? heading[1].length :
+      ['卷', '篇'].includes(heading[1]) ? 1 : heading[1] === '部' ? 1.5 : heading[1] === '节' ? 3 : 2;
+    // A heading immediately followed by a deeper one is a group, not a blank page.
+    if (pending && depth <= pending) materialize();
+    for (const level of levels.keys()) if (level >= depth) levels.delete(level);
+    if (depth === 1) book.volumeCount++;
+    if (depth === 2) {
+      const part = caption.trim() || numberedPart.exec(name)?.[1];
+      if (part) levels.set(1.5, book.node(part, 'part'));
+      else if (closing.test(name)) levels.delete(1.5);
+      lead = caption;
+      caption = '';
+    }
+    const kind = depth === 1 ? 'volume' : depth === 1.5 ? 'part' : depth === 2 ? 'chapter' : 'section';
+    levels.set(depth, book.node(name, kind));
+    pending = depth;
   }
   if (caption) append(caption);
-  if (pending) book.section(volume!, volume);
+  if (pending) materialize();
   return book.finish();
 }

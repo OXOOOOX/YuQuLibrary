@@ -7,7 +7,7 @@ import { BookDirectory, BookReader } from './book-reader';
 
 type Shelf = { books: Book[] };
 type Reader = { book: Book; copy: Awaited<ReturnType<typeof openCopy>> };
-const stats = (b: BookInfo) => [b.format.toUpperCase(), b.volumeCount ? b.volumeCount + ' 卷' : '', b.chapterCount + ' 节',
+const stats = (b: BookInfo) => [b.format.toUpperCase(), b.volumeCount > 0 ? b.volumeCount + ' 卷' : '', b.chapterCount + ' 节',
   b.paragraphCount.toLocaleString('zh-CN') + ' 段'].filter(Boolean).join(' · ');
 
 export function BookPanel({ account }: { account: AccountSession }) {

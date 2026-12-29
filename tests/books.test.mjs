@@ -66,3 +66,12 @@ test('EPUB rejects invalid ZIP, protected, unsafe, active, external and oversize
   ]) await assert.rejects(parseEpub(epub(3, extra)), { code: 'BOOK_INVALID' });
   await assert.rejects(parseEpub(epub(3, { 'book/oversized': Buffer.alloc(32 * 1024 * 1024) })), { code: 'BOOK_TOO_LARGE' });
 });
+
+test('large repeated volume names stay below the 16 MiB client directory budget', () => {
+  const line = '# ' + '帆'.repeat(512) + '\n';
+  const { chapters } = txt(line.repeat(2000) + '归港');
+  const bytes = Buffer.byteLength(JSON.stringify({ chapters }));
+  assert.equal(chapters.length, 2000);
+  assert.ok(bytes > 8 * 1024 * 1024 && bytes + 4096 < 16 * 1024 * 1024);
+  assert.throws(() => txt(line.repeat(3000) + '终点'), { code: 'BOOK_TOO_LARGE' });
+});

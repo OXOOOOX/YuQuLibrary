@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { readingSlots, readingWindow } from './book-window';
 import type { Book, BookChapter, BookNode, BookPosition } from '@yuqu/contracts';
 import { invalidCopy, pageSize, type openCopy } from './book-copy';
 
@@ -62,8 +63,9 @@ function visible(box: HTMLElement) {
 }
 export function BookReader({ book, copy, close, persist }: ReaderProps) {
   const { chapters } = copy;
-  const slots = useMemo(() => chapters.flatMap(c => Array.from({ length: Math.max(1, Math.ceil(c.paragraphCount / pageSize)) },
-    (_, p) => ({ index: c.index, start: p * pageSize }))), [chapters]);
+  const slots = useMemo(() => readingSlots(chapters), [chapters]);
+  const rendered = useRef<Slice[]>([]);
+  const resizing = useRef(false);
   const box = useRef<HTMLDivElement>(null), pending = useRef<AbortController | null>(null);
   const [slices, setSlices] = useState<Slice[]>([]);
   const [current, setCurrent] = useState(book.progress?.chapterIndex ?? 0);
@@ -91,14 +93,30 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     viewport.scrollTop += rect.top - viewport.getBoundingClientRect().top - pin.ratio * rect.height;
     pin.width = viewport.clientWidth; pin.height = viewport.clientHeight;
   }
-  useLayoutEffect(() => {
+  function range(number: number) {
+    const viewport = box.current!;
+    return readingWindow(slots, number, viewport.clientHeight, parseFloat(getComputedStyle(viewport).lineHeight));
+  }
+  function reflow() {
+    const pin = pinned.current;
+    if (!box.current || !pin?.node.isConnected) return;
     restoreLayout();
-    const observer = new ResizeObserver(restoreLayout);
+    const number = Number(pin.node.dataset.slice), { start, end } = range(number);
+    const pages = rendered.current;
+    if (pages[0]?.number === start && pages.at(-1)?.number === end - 1) return;
+    if (!pending.current) {
+      resizing.current = true;
+      void load(number);
+    }
+  }
+  useLayoutEffect(() => {
+    reflow();
+    const observer = new ResizeObserver(reflow);
     observer.observe(box.current!);
     return () => observer.disconnect();
   }, [size]);
   function observe() {
-    if (!box.current) return;
+    if (!box.current || resizing.current) return;
     const viewport = box.current, pin = pinned.current;
     if (pin?.node.isConnected && (viewport.clientWidth !== pin.width || viewport.clientHeight !== pin.height)) {
       restoreLayout();
@@ -125,25 +143,38 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     const controller = new AbortController(); pending.current = controller;
     const signal = controller.signal;
     try {
-      const start = Math.max(0, number - 5);
-      const next = await Promise.all(slots.slice(start, number + 9).map(async (slot, i) => {
-        const existing = slices.find(s => s.number === start + i);
+      const { start, end } = range(number);
+      const cache = new Map(rendered.current.map(s => [s.number, s]));
+      const next = await Promise.all(slots.slice(start, end).map(async (slot, i) => {
+        const existing = cache.get(start + i);
         return existing ?? { ...slot, number: start + i, lines: await copy.page(slot.index, slot.start, signal) };
       }));
       const viewport = box.current;
       if (!viewport || signal.aborted) return;
       const anchor = visible(viewport), top = anchor?.getBoundingClientRect().top;
+      // Fast scrolling may have moved the viewport outside the proposed window
+      // while IndexedDB was reading. Never discard that visible anchor.
+      if (!target && !resizing.current && anchor) {
+        const current = Number(anchor.dataset.slice);
+        if (current < start || current >= end) { void load(current); return; }
+      }
+      rendered.current = next;
       center.current = number;
       flushSync(() => { setSlices(next); if (target) setDirectory(false); setError(''); });
       if (target) {
         pinned.current = null;
         const element = viewport.querySelector<HTMLElement>('[data-chapter="' + target.chapterIndex + '"][data-offset="' + target.offset + '"]');
         if (element) viewport.scrollTop += element.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
-      } else if (anchor?.isConnected && top !== undefined) viewport.scrollTop += anchor.getBoundingClientRect().top - top;
+      } else if (resizing.current) restoreLayout();
+      else if (anchor?.isConnected && top !== undefined) viewport.scrollTop += anchor.getBoundingClientRect().top - top;
+      resizing.current = false;
       pending.current = null;
       observe();
+      // Catch a resize that landed during decryption, without waiting for a scroll.
+      const latest = range(number);
+      if (latest.start !== start || latest.end !== end) reflow();
     } catch {
-      if (!signal.aborted) { setError(invalidCopy); setSpeed(0); pending.current = null; }
+      if (!signal.aborted) { setError(invalidCopy); setSpeed(0); resizing.current = false; pending.current = null; }
     }
   }
   function jump(at: BookPosition) {
@@ -166,7 +197,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       const viewport = box.current;
       if (!viewport) return;
       remainder += Math.min(80, now - previous) * speed / 1000; previous = now;
-      if (!pending.current && viewport.scrollHeight - viewport.scrollTop <= viewport.clientHeight + 1) {
+      if (!pending.current && rendered.current.at(-1)?.number === slots.length - 1 && viewport.scrollHeight - viewport.scrollTop <= viewport.clientHeight + 1) {
         setSpeed(0); return;
       }
       if (remainder >= 1) { viewport.scrollTop += Math.floor(remainder); remainder %= 1; }

@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { ReadingProgress } from './book-progress';
 import { readingSlots, readingWindow } from './book-window';
 import type { Book, BookChapter, BookNode, BookPosition } from '@yuqu/contracts';
 import { invalidCopy, pageSize, type openCopy } from './book-copy';
@@ -72,7 +73,9 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
   const [directory, setDirectory] = useState(false);
   const [error, setError] = useState('');
   const [size, setSize] = useState(18), [speed, setSpeed] = useState(0);
-  const center = useRef(-1), last = useRef(''), saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [progress] = useState(() => new ReadingProgress(book.progress ?? undefined));
+  const failed = useRef<BookPosition | undefined>(undefined);
+  const center = useRef(-1), saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const queue = useRef(Promise.resolve()), position = useRef<BookPosition | undefined>(undefined);
   const live = useRef(false);
   function save() {
@@ -80,8 +83,12 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     const next = position.current;
     if (!next) return queue.current;
     position.current = undefined;
-    queue.current = queue.current.then(() => persist(next, AbortSignal.timeout(8000))).catch(() => {
-      if (live.current) { last.current = ''; setError('阅读进度未保存，请检查网络后重试。'); }
+    queue.current = queue.current.then(async () => {
+      if (!live.current) return;
+      await persist(next, AbortSignal.timeout(8000));
+      failed.current = undefined;
+    }).catch(() => {
+      if (live.current) { failed.current = next; setError('阅读进度未保存，请检查网络后重试。'); }
     });
     return queue.current;
   }
@@ -91,6 +98,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     if (!pin?.node.isConnected || !viewport) return;
     const rect = pin.node.getBoundingClientRect();
     viewport.scrollTop += rect.top - viewport.getBoundingClientRect().top - pin.ratio * rect.height;
+    progress.align(viewport.scrollTop);
     pin.width = viewport.clientWidth; pin.height = viewport.clientHeight;
   }
   function range(number: number) {
@@ -115,7 +123,8 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     observer.observe(box.current!);
     return () => observer.disconnect();
   }, [size]);
-  function observe() {
+  function beginScroll() { progress.scrolling = true; }
+  function observe(source: 'scroll' | 'selection' | 'layout') {
     if (!box.current || resizing.current) return;
     const viewport = box.current, pin = pinned.current;
     if (pin?.node.isConnected && (viewport.clientWidth !== pin.width || viewport.clientHeight !== pin.height)) {
@@ -128,17 +137,15 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     pinned.current = { node: anchor, width: viewport.clientWidth, height: viewport.clientHeight,
       ratio: (rect.top - viewport.getBoundingClientRect().top) / rect.height };
     const at = locationOf(anchor), number = Number(anchor.dataset.slice);
-    const key = at.chapterIndex + '/' + at.offset;
-    if (last.current !== key) {
-      last.current = key;
-      setCurrent(at.chapterIndex);
+    setCurrent(at.chapterIndex);
+    if (progress.observe(at, viewport.scrollTop, source)) {
       position.current = at;
       clearTimeout(saveTimer.current); saveTimer.current = setTimeout(save, 350);
     }
     if (Math.abs(center.current - number) >= 2 && !pending.current) void load(number);
   }
   // Preserve the visible line while extending either edge of the decrypted window.
-  async function load(number: number, target?: BookPosition) {
+  async function load(number: number, target?: BookPosition, selected = false) {
     pending.current?.abort();
     const controller = new AbortController(); pending.current = controller;
     const signal = controller.signal;
@@ -169,7 +176,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       else if (anchor?.isConnected && top !== undefined) viewport.scrollTop += anchor.getBoundingClientRect().top - top;
       resizing.current = false;
       pending.current = null;
-      observe();
+      observe(selected ? 'selection' : 'layout');
       // Catch a resize that landed during decryption, without waiting for a scroll.
       const latest = range(number);
       if (latest.start !== start || latest.end !== end) reflow();
@@ -177,9 +184,9 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       if (!signal.aborted) { setError(invalidCopy); setSpeed(0); resizing.current = false; pending.current = null; }
     }
   }
-  function jump(at: BookPosition) {
+  function jump(at: BookPosition, selected = false) {
     const page = slots.findIndex(s => s.index === at.chapterIndex && s.start === Math.floor(at.offset / pageSize) * pageSize);
-    if (page >= 0) void load(page, at);
+    if (page >= 0) void load(page, at, selected);
   }
   useEffect(() => {
     live.current = true;
@@ -187,7 +194,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     const flush = () => { void save(); };
     window.addEventListener('pagehide', flush);
     return () => {
-      live.current = false; pending.current?.abort(); window.removeEventListener('pagehide', flush); void save();
+      live.current = false; pending.current?.abort(); window.removeEventListener('pagehide', flush); clearTimeout(saveTimer.current);
     };
   }, []);
   useEffect(() => {
@@ -200,7 +207,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       if (!pending.current && rendered.current.at(-1)?.number === slots.length - 1 && viewport.scrollHeight - viewport.scrollTop <= viewport.clientHeight + 1) {
         setSpeed(0); return;
       }
-      if (remainder >= 1) { viewport.scrollTop += Math.floor(remainder); remainder %= 1; }
+      if (remainder >= 1) { beginScroll(); viewport.scrollTop += Math.floor(remainder); remainder %= 1; }
       frame = requestAnimationFrame(tick);
     }
     frame = requestAnimationFrame(tick);
@@ -226,11 +233,14 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     </div>
     {error ? <p role="alert" className="error">{error} <button onClick={() => {
       if (error === invalidCopy) jump({ chapterIndex: current, offset: 0 });
-      else { setError(''); observe(); }
+      else { setError(''); position.current ??= failed.current; void save(); }
     }}>重试</button></p> : null}
     <div className="book-view">
-      {directory ? <BookDirectory chapters={chapters} current={current} jump={chapterIndex => jump({ chapterIndex, offset: 0 })} /> : null}
-      <div ref={box} tabIndex={0} aria-label="连续正文" className="book-paper" style={{ fontSize: size }} onScroll={observe}>
+      {directory ? <BookDirectory chapters={chapters} current={current} jump={chapterIndex => jump({ chapterIndex, offset: 0 }, true)} /> : null}
+      <div ref={box} tabIndex={0} aria-label="连续正文" className="book-paper" style={{ fontSize: size }}
+        onWheel={beginScroll} onPointerDown={beginScroll} onTouchMove={beginScroll}
+        onKeyDown={event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) beginScroll(); }}
+        onScroll={() => observe('scroll')} onScrollEnd={() => { progress.scrolling = false; }}>
         {slices.map(s => {
           const item = chapters[s.index];
           const part = item.path?.find(n => n.kind === 'part' && n.index === s.index && n.title === s.lines[0]?.trim());

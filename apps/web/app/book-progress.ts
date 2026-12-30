@@ -28,6 +28,11 @@ export class ProgressWrites {
   private failed?: BookPosition;
   private queue = Promise.resolve();
 
+  constructor(interrupted?: BookPosition) {
+    // A recovered coordinate is still unconfirmed. Only explicit retry may send it.
+    this.latest = this.failed = interrupted;
+  }
+
   move(at: BookPosition) { this.latest = at; }
   get unsaved() { return !!this.latest; }
   get needsRetry() { return !!this.latest && this.latest === this.failed && !this.scheduled; }

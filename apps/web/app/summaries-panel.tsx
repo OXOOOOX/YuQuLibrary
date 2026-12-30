@@ -1,5 +1,7 @@
 'use client';
 
+import { Icon } from './artwork';
+
 import { useEffect, useRef, useState } from 'react';
 import { MAX_DURATION_MS } from '@yuqu/domain/media-limits';
 import type { SummaryDocument, SummaryEvidence, SummaryResult, SummariesPage, SummaryTopicOverview, SummaryTopicPage, SummaryTopicPoint } from '@yuqu/contracts';
@@ -142,15 +144,13 @@ function SummaryResultView({ result, label, documentId, mediaVersionId, audioAva
         return <li key={`${result.id}:${pointIndex}`} className="summary-point">
           <p>{point.text}</p>
           {point.evidenceCount > 0 ? <>
-            <button type="button" className="text-button" disabled={state?.loading} onClick={() => onEvidence(result, pointIndex)}>
-              {state?.loading ? '正在读取依据…' : state?.visible && state.evidence ? '收起依据' : state?.error ? '重试查看依据' : `查看依据（${point.evidenceCount}）`}
-            </button>
+            <button type="button" className="text-button" disabled={state?.loading} onClick={() => onEvidence(result, pointIndex)} data-action="" aria-label={state?.loading ? '正在读取依据…' : state?.visible && state.evidence ? '收起依据' : state?.error ? '重试查看依据' : `查看依据（${point.evidenceCount}）`}><Icon name="cite" /></button>
             {state?.error ? <p className="error" role="alert">{state.error}</p> : null}
             {state?.visible && loadedEvidence ? <div className="summary-evidence" aria-label="总结依据原文">
               {loadedEvidence.segments.map(segment => <div key={segment.id} className="summary-evidence-item">
                 <div className="summary-evidence-heading"><span className="transcript-time">{time(segment.startMs)}–{time(segment.endMs)}</span>
                   <button type="button" className="text-button" disabled={playbackBusy || !audioAvailable || !loadedEvidence.audioAvailable || segment.endMs <= segment.startMs}
-                    onClick={() => { void play(mediaVersionId, segment.startMs, segment.endMs); }}>{!audioAvailable || !loadedEvidence.audioAvailable ? '音频已清理' : segment.endMs > segment.startMs ? '回听原文' : '无可播放时长'}</button></div>
+                    onClick={() => { void play(mediaVersionId, segment.startMs, segment.endMs); }} data-action="" aria-label={!audioAvailable || !loadedEvidence.audioAvailable ? '音频已清理' : segment.endMs > segment.startMs ? '回听原文' : '无可播放时长'}><Icon name="rewind" /></button></div>
                 <p>{segment.text}</p>
               </div>)}
             </div> : null}
@@ -230,7 +230,7 @@ function SummaryTopicsView({ document, overview, mediaVersionId, active, audioAv
       const heading = topicHeading.current;
       if (heading) {
         const player = globalThis.document.querySelector<HTMLElement>('.persistent-player');
-        heading.style.scrollMarginTop = `${(player?.getBoundingClientRect().height ?? 0) + 12}px`;
+        heading.style.scrollMarginTop = `${(player && getComputedStyle(player).position === 'sticky' && player.getBoundingClientRect().left < heading.getBoundingClientRect().right ? player.getBoundingClientRect().height : 0) + 12}px`;
         heading.scrollIntoView({ block: 'start', behavior: 'auto' });
       }
     });
@@ -279,9 +279,9 @@ function SummaryTopicsView({ document, overview, mediaVersionId, active, audioAv
     {topicIndex !== null ? <section aria-label="主题要点">
       <h4 ref={topicHeading}>{overview.topics[topicIndex].title}</h4>
       {busy ? <p className="muted" role="status">正在读取主题要点…</p> : null}
-      {error ? <div><p className="error" role="alert">{error}</p><button type="button" onClick={() => void load(topicIndex, after, history)}>重试读取主题</button>{history.length ? <button type="button" onClick={() => void load(topicIndex, history.at(-1) ?? 0, history.slice(0, -1))}>上一页要点</button> : null}</div> : null}
+      {error ? <div><p className="error" role="alert">{error}</p><button type="button" onClick={() => void load(topicIndex, after, history)} data-action="" aria-label="重试读取主题"><Icon name="refresh" /></button>{history.length ? <button type="button" onClick={() => void load(topicIndex, history.at(-1) ?? 0, history.slice(0, -1))} data-action="" aria-label="上一页要点"><Icon name="back" /></button> : null}</div> : null}
       {page?.points.map((point, index) => <SummaryResultView key={evidenceKey(point.nodeId, point.pointIndex)} result={{ id: point.nodeId, title: '', startMs: point.startMs, endMs: point.endMs, points: [point] }} label={`要点 ${after + index + 1}`} documentId={document.id} mediaVersionId={mediaVersionId} audioAvailable={audioAvailable} playbackBusy={playbackBusy} evidence={evidence} pointIndexes={[point.pointIndex]} onEvidence={() => { void loadEvidence(point); }} play={play} />)}
-      {page ? <div className="transcript-navigation"><button type="button" disabled={busy || !history.length} onClick={() => void load(topicIndex, history.at(-1) ?? 0, history.slice(0, -1))}>上一页要点</button><span className="muted">{after + 1}–{after + page.points.length} / {page.totalPoints} 条</span><button type="button" disabled={busy || page.nextAfter === null} onClick={() => { if (page.nextAfter !== null) void load(topicIndex, page.nextAfter, [...history, after]); }}>下一页要点</button></div> : null}
+      {page ? <div className="transcript-navigation"><button type="button" disabled={busy || !history.length} onClick={() => void load(topicIndex, history.at(-1) ?? 0, history.slice(0, -1))} data-action="" aria-label="上一页要点"><Icon name="back" /></button><span className="muted">{after + 1}–{after + page.points.length} / {page.totalPoints} 条</span><button type="button" disabled={busy || page.nextAfter === null} onClick={() => { if (page.nextAfter !== null) void load(topicIndex, page.nextAfter, [...history, after]); }} data-action="" aria-label="下一页要点"><Icon name="next" /></button></div> : null}
     </section> : null}
   </section>;
 }
@@ -443,23 +443,23 @@ export function SummariesPanel({ mediaVersionId, audioAvailable, playbackBusy, a
 
   const summaryDocument = page?.document ?? null;
   const canRetry = summaryDocument?.status === 'failed' || summaryDocument?.status === 'cancelled';
-  if (!expanded) return <div className="summaries-collapsed"><button type="button" className="text-button" onClick={() => setExpanded(true)}>分段与整期总结</button><span className="muted">按需整理已完成文稿</span></div>;
+  if (!expanded) return <div className="summaries-collapsed"><button type="button" className="text-button" onClick={() => setExpanded(true)} data-action="" aria-label="分段与整期总结"><Icon name="summary" /></button><span className="muted">按需整理已完成文稿</span></div>;
   return <section ref={panel} className="summaries-panel" aria-label="分段与整期总结">
-    <div className="summaries-heading"><div><h2>分段与整期总结</h2><p className="muted">依据这期已完成文稿整理，原文依据可按点查看。</p></div><button type="button" className="text-button" onClick={close}>收起</button></div>
-    {error ? <div><p className="error" role="alert">{error}</p><button type="button" disabled={busy} onClick={() => setRevision(value => value + 1)}>重试读取总结</button></div> : null}
+    <div className="summaries-heading"><div><h2>分段与整期总结</h2><p className="muted">依据这期已完成文稿整理，原文依据可按点查看。</p></div><button type="button" className="text-button" onClick={close} data-action="" aria-label="收起"><Icon name="close" /></button></div>
+    {error ? <div><p className="error" role="alert">{error}</p><button type="button" disabled={busy} onClick={() => setRevision(value => value + 1)} data-action="" aria-label="重试读取总结"><Icon name="refresh" /></button></div> : null}
     {notice ? <p className="muted" role="status">{notice}</p> : null}
     {!page ? <p className="muted">正在读取总结状态…</p> : <>
       {summaryDocument ? <div className="summary-status"><span>{statusLabel(summaryDocument.status)} · 已完成分段 {summaryDocument.completedParts}/{summaryDocument.totalParts} · 已完成任务 {summaryDocument.completedTasks}/{summaryDocument.totalTasks}</span>{summaryDocument.status === 'queued' || summaryDocument.status === 'running' ? <span className="muted">已完成部分可先阅读</span> : null}</div> : null}
       {!transcriptReady ? <p className="muted">整期文稿完成后才能生成总结，当前仍可阅读已完成内容。</p> : null}
-      {page.canGenerate && transcriptReady ? <button type="button" disabled={busy} onClick={generate}>{summaryDocument ? '重新整理总结' : page.bridgeOnline ? '生成分段与整期总结' : '排队生成分段与整期总结'}</button> : null}
+      {page.canGenerate && transcriptReady ? <button type="button" disabled={busy} onClick={generate} data-action="" aria-label={summaryDocument ? '重新整理总结' : page.bridgeOnline ? '生成分段与整期总结' : '排队生成分段与整期总结'}><Icon name="summary" /></button> : null}
       {summaryDocument && page.canGenerate ? <p className="muted">可按主题重新完整整理，原总结记录保留。</p> : null}
       {!page.bridgeOnline && (page.canGenerate || summaryDocument?.status === 'queued' || summaryDocument?.status === 'running' || canRetry) ? <p className="muted">AI 服务暂时离线，提交后会排队等待连接恢复。</p> : null}
-      {canRetry ? <div className="source-actions"><button type="button" disabled={busy} onClick={() => { if (summaryDocument) void mutate({ action: 'retry', documentId: summaryDocument.id }); }}>继续生成总结</button></div> : null}
-      {summaryDocument?.status === 'queued' || summaryDocument?.status === 'running' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (summaryDocument) void mutate({ action: 'cancel', documentId: summaryDocument.id }); }}>停止生成</button> : null}
+      {canRetry ? <div className="source-actions"><button type="button" disabled={busy} onClick={() => { if (summaryDocument) void mutate({ action: 'retry', documentId: summaryDocument.id }); }} data-action="" aria-label="继续生成总结"><Icon name="play" /></button></div> : null}
+      {summaryDocument?.status === 'queued' || summaryDocument?.status === 'running' ? <button type="button" className="text-button" disabled={busy} onClick={() => { if (summaryDocument) void mutate({ action: 'cancel', documentId: summaryDocument.id }); }} data-action="" aria-label="停止生成"><Icon name="stop" /></button> : null}
       {summaryDocument?.status === 'complete' && page.overview ? <section className="summary-overview" aria-label="整期总结"><SummaryResultView result={page.overview} label="整期总结" documentId={summaryDocument.id} mediaVersionId={mediaVersionId} audioAvailable={audioAvailable && page.audioAvailable} playbackBusy={playbackBusy} evidence={evidence} onEvidence={(result, pointIndex) => { void loadEvidence(result, pointIndex); }} play={play} /></section> : null}
       {summaryDocument?.status === 'complete' && page.topicOverview ? <SummaryTopicsView key={`${mediaVersionId}:${summaryDocument.id}:${revision}`} document={summaryDocument} overview={page.topicOverview} mediaVersionId={mediaVersionId} active={active} audioAvailable={audioAvailable && page.audioAvailable} playbackBusy={playbackBusy} play={play} /> : null}
       {page.parts.length ? <section className="summary-parts" aria-label="已完成分段"><h3>已完成分段</h3>{page.parts.map(part => <SummaryResultView key={part.id} result={part} label={`第 ${part.index + 1} 段`} documentId={summaryDocument?.id ?? ''} mediaVersionId={mediaVersionId} audioAvailable={audioAvailable && page.audioAvailable} playbackBusy={playbackBusy} evidence={evidence} onEvidence={(result, pointIndex) => { void loadEvidence(result, pointIndex); }} play={play} />)}</section> : summaryDocument && summaryDocument.status !== 'complete' ? <p className="muted">已完成的分段会在这里显示，未完成范围不会提前展示。</p> : summaryDocument?.status === 'complete' ? <p className="muted">暂无可显示的分段总结。</p> : null}
-      {summaryDocument ? <div className="transcript-navigation"><button type="button" disabled={busy || !history.length} onClick={previousPage}>上一页</button><span className="muted">{page.nextAfter === null ? '已到分段末尾' : '还有更多已完成分段'}</span><button type="button" disabled={busy || page.nextAfter === null} onClick={nextPage}>下一页</button></div> : null}
+      {summaryDocument ? <div className="transcript-navigation"><button type="button" disabled={busy || !history.length} onClick={previousPage} data-action="" aria-label="上一页"><Icon name="back" /></button><span className="muted">{page.nextAfter === null ? '已到分段末尾' : '还有更多已完成分段'}</span><button type="button" disabled={busy || page.nextAfter === null} onClick={nextPage} data-action="" aria-label="下一页"><Icon name="next" /></button></div> : null}
     </>}
     {!audioAvailable ? <p className="muted">音频已清理，总结和原文依据仍可阅读。</p> : null}
   </section>;

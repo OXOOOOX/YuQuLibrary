@@ -1,5 +1,8 @@
 'use client';
 
+import { useDecision } from './action-ui';
+
+import { Artwork, Icon } from './artwork';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { LibraryItem, StorageUsage } from '@yuqu/contracts';
 import { time } from './knowledge-ui';
@@ -29,6 +32,7 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
   visible: boolean;
 }) {
   const open = visible;
+  const { decide, decision } = useDecision();
   const [adding, setAdding] = useState(false);
   const [url, setUrl] = useState('');
   const [title, setTitle] = useState('');
@@ -36,6 +40,8 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
   const [jobs, setJobs] = useState<ImportJob[]>([]);
   const [usage, setUsage] = useState<StorageUsage | null>(null);
   const [preview, setPreview] = useState<FeedPreview | null>(null);
+  const [pollError, setPollError] = useState('');
+  const [submitted, setSubmitted] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -62,7 +68,7 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
       if (library.status === 'fulfilled') { setItems(library.value.items); setUsage(library.value.usage); }
       if (imports.status === 'fulfilled') setJobs(imports.value.jobs);
       const failure = outcomes.find(value => value.status === 'rejected');
-      if (failure?.status === 'rejected') setError(readable(failure.reason));
+      setPollError(failure?.status === 'rejected' ? readable(failure.reason) : '');
       setLoading(false);
     };
     refreshRef.current = refresh;
@@ -92,13 +98,15 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setPreview(null);
+    if (action.current || !url.trim()) return;
+    setPreview(null); setSubmitted([]);
     await perform<FeedPreview>('/api/imports/preview', { kind: 'auto', url: url.trim() }, result => {
       setPreview(result); if (!result.episodes.length) setNotice('这个链接中没有可导入的内容。');
     });
   }
   async function importAudio(sourceUrl: string, title: string) {
     await perform<{ job: ImportJob }>('/api/imports', { url: sourceUrl, ...(title ? { title } : {}) }, result => {
+      setSubmitted(current => [...current, sourceUrl]);
       setNotice(result.job.status === 'ready' ? '这项内容已在资料库，可以开始播放。' : '已加入导入任务，可以继续浏览，完成后会出现在资料库。');
     });
   }
@@ -109,22 +117,22 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
     const description = mode === 'audio'
       ? '清理音频后将不能回听，文稿、聊天、收藏和备注会保留。正在播放的设备会停止播放。仅已完成转写的资料可清理音频。'
       : '将永久删除音频、文稿、聊天记录及本集的收藏和备注，正在处理的任务和播放也会停止。此操作无法撤销。';
-    if (!window.confirm(`「${item.title}」\n${description}\n确定继续吗？`)) return;
+    if (!await decide(`「${item.title}」\n${description}\n确定继续吗？`)) return;
     await perform(`/api/library/${encodeURIComponent(item.mediaVersionId)}/remove`, { mode }, async () => {
       await removed(item.mediaVersionId, mode);
       setNotice(mode === 'audio' ? '文稿和聊天已保留，音频正在后台回收空间。' : '整期资料已删除，文件正在后台回收空间。');
     });
   }
   async function removeJob(job: ImportJob) {
-    if (!window.confirm(`删除「${job.title || '音频导入'}」的导入任务？此操作无法撤销。`)) return;
+    if (!await decide(`删除「${job.title || '音频导入'}」的导入任务？此操作无法撤销。`)) return;
     await perform(`/api/imports/${encodeURIComponent(job.id)}/remove`, {}, () => setNotice('导入任务已删除。'));
   }
 
-  return <section className="library-panel" aria-label="资料库与导入">
+  return <section className="library-panel" aria-label="资料库与导入">{decision}
     <div className="library-heading">
-      <h2>我的资料</h2>
+      <h2>我的节目</h2>
       <button type="button" className={adding ? '' : 'primary'} aria-expanded={adding} aria-controls="library-import"
-        onClick={() => setAdding(value => !value)}>{adding ? '收起添加' : '添加节目'}</button>
+        disabled={busy} onClick={() => setAdding(value => !value)} data-action="" aria-label={adding ? '收起添加' : '添加节目'}><Icon name={adding ? 'close' : 'add'} /></button>
     </div>
     <div className="library-content">
       {usage ? <div className="storage-usage" aria-label="资料容量">
@@ -135,28 +143,31 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
       <form id="library-import" className="import-form" hidden={!adding} onSubmit={event => { void submit(event); }}>
         <label className="field"><span>粘贴音频、播客 RSS、B 站或抖音链接</span>
           <input type="text" inputMode="url" aria-label="导入链接" required maxLength={2048} placeholder="https://…" value={url} disabled={busy}
-            onChange={event => { setUrl(event.target.value); setPreview(null); setError(''); setNotice(''); }} /></label>
+            onChange={event => { setUrl(event.target.value); setTitle(''); setPreview(null); setError(''); setNotice(''); }} /></label>
         {preview?.kind === 'audio' ? <label className="field"><span>标题（可选）</span><input aria-label="音频标题" maxLength={240} value={title} disabled={busy} onChange={event => setTitle(event.target.value)} /></label> : null}
-        <button type="submit" className="primary" disabled={busy || !url.trim()}>{busy ? '正在识别…' : '识别并预览'}</button>
+        <button type="submit" className="primary" disabled={busy || !url.trim()} data-action="" aria-label={busy ? '正在识别…' : '识别并预览'}><Icon name="scan" /></button>
         <p className="muted">抖音和 B 站可直接粘贴整段分享文本、短链接或完整视频链接，B 站也支持 BV 号。仅导入公开视频的独立音轨。另支持 RSS、MP3、M4A、AAC、WAV。每集最多 1 GiB、12 小时，下载后自动生成文稿。</p>
       </form>
       {notice ? <p role="status" className="muted">{notice}</p> : null}
+      {pollError && <p className="error" role="alert">{pollError} <button onClick={() => void refreshRef.current()} disabled={loading || busy} data-action="" aria-label="重试读取"><Icon name="refresh" /></button></p>}
       {error ? <p role="alert" className="error">{error}</p> : null}
       {adding && preview ? <section aria-label="可导入内容"><h2>{preview.title || '内容列表'}</h2><ul className="library-list rss-list">
         {preview.episodes.map((episode, index) => <li key={`${index}:${episode.url}`}><span className="item-title">{episode.title}</span>
-          <button disabled={busy} onClick={() => { void importAudio(episode.url, preview.kind === 'audio' && title.trim() ? title.trim() : episode.title); }} aria-label={`导入 ${episode.title}`}>确认导入</button></li>)}
+          <button disabled={busy || submitted.includes(episode.url)} onClick={() => { void importAudio(episode.url, preview.kind === 'audio' && title.trim() ? title.trim() : episode.title); }} aria-label={(submitted.includes(episode.url) ? '已提交 ' : '确认导入 ') + episode.title} data-action=""><Icon name={submitted.includes(episode.url) ? 'saved' : 'confirm'} /></button></li>)}
       </ul></section> : null}
       <section aria-label="我的资料">
-        {loading && !items.length ? <p className="muted">正在读取资料…</p> : !items.length ? <p className="muted">点“添加节目”，粘贴音频、播客 RSS、B 站或抖音链接。</p> : <ul className="library-list">
-          {items.map(item => <li key={item.mediaVersionId}><div className="item-copy"><span className="item-title">{item.title}</span>
-            <span className="muted">{time(item.durationMs)} · {item.audioAvailable ? `音频可听 · ${bytes(item.byteSize)}` : '音频已清理，文稿保留'}{currentMediaId === item.mediaVersionId ? ' · 当前内容' : ''}</span>
-            {item.transcript ? <span className="muted">{item.transcript.status === 'ready' ? '整期文稿已完成' : `文稿已到 ${time(item.transcript.completedMs)} · ${item.transcript.status === 'failed' ? '转写中断，可进入文稿重试' : '整期提问等待完成'}`}</span> : null}</div>
+        {loading && !items.length ? <p className="muted">正在读取资料…</p> : !items.length ? <p className="muted">点“添加节目”，粘贴音频、播客 RSS、B 站或抖音链接。</p> : <ul className="library-list episodes">
+          {items.map(item => <li key={item.mediaVersionId}><Artwork seed={item.mediaVersionId} /><div className="item-copy"><span className="item-title">{item.title}</span>
+            <span className="muted">{time(item.durationMs)} · {item.audioAvailable ? `${bytes(item.byteSize)}` : '音频已清理，文稿保留'}{currentMediaId === item.mediaVersionId ? ' · 当前内容' : ''}</span>
+            {item.transcript ? <span className="muted">{item.transcript.status === 'ready' ? '文稿已就绪' : `文稿已到 ${time(item.transcript.completedMs)} · ${item.transcript.status === 'failed' ? '转写中断，可进入文稿重试' : '整期提问等待完成'}`}</span> : null}</div>
             <div className="library-actions">
-              {item.audioAvailable ? <button disabled={playbackBusy || busy} onClick={() => { void play(item.mediaVersionId); }} aria-label={`播放 ${item.title}`}>播放</button> : null}
-              <button disabled={busy} onClick={() => read(item)} aria-label={`查看文稿 ${item.title}`}>查看文稿</button>
-              {item.deletable ? <details className="item-manage"><summary>管理</summary><div>
-                {item.audioAvailable ? <button disabled={busy} onClick={() => { void remove(item, 'audio'); }}>清理音频</button> : null}
-                <button disabled={busy} onClick={() => { void remove(item, 'all'); }}>删除整期资料</button>
+              {item.audioAvailable ? <button disabled={playbackBusy || busy} onClick={() => { void play(item.mediaVersionId); }} title="在本机播放" aria-label={`播放 ${item.title}`} data-action=""><Icon name="play" /></button> : null}
+              <button disabled={busy} onClick={() => read(item)} title="查看文稿" aria-label={`查看文稿 ${item.title}`} data-action=""><Icon name="paper" /></button>
+              {item.deletable ? <details className="item-manage"><summary aria-label={'管理 ' + item.title} title="管理节目" data-action=""><Icon name="more" /></summary><div>
+                {item.audioAvailable && (item.transcript?.status === 'ready'
+                  ? <button disabled={busy} onClick={() => { void remove(item, 'audio'); }} data-action="" aria-label={'清理音频「' + item.title + '」'}><Icon name="mute" /></button>
+                  : <span className="muted">文稿完成后可清理音频</span>)}
+                <button disabled={busy} onClick={() => { void remove(item, 'all'); }} className="destructive" data-action="" aria-label={'删除整期资料「' + item.title + '」'}><Icon name="bin" /></button>
               </div></details> : null}
             </div></li>)}
         </ul>}
@@ -164,8 +175,8 @@ export function LibraryPanel({ currentMediaId, playbackBusy, play, read, removed
       {jobs.length ? <section aria-label="导入任务"><h2>导入任务</h2><ul className="library-list">
         {jobs.map(job => <li key={job.id}><div className="item-copy"><span className="item-title">{job.title || '音频导入'}</span>
           <span className="muted">{stateLabel[job.status]}</span>{job.error ? <span className="error">{job.error}</span> : null}</div>
-          {job.status === 'failed' && job.attempts < 3 ? <button disabled={busy} onClick={() => { void retry(job.id); }} aria-label={`重试 ${job.title || '音频导入'}`}>重试</button> : null}
-          {job.status === 'queued' || job.status === 'failed' ? <button disabled={busy} onClick={() => { void removeJob(job); }} aria-label={`删除导入 ${job.title || '音频导入'}`}>删除任务</button> : null}
+          {job.status === 'failed' && job.attempts < 3 ? <button disabled={busy} onClick={() => { void retry(job.id); }} aria-label={`重试 ${job.title || '音频导入'}`} data-action=""><Icon name="refresh" /></button> : null}
+          {job.status === 'queued' || job.status === 'failed' ? <button disabled={busy} onClick={() => { void removeJob(job); }} aria-label={`删除导入 ${job.title || '音频导入'}`} data-action=""><Icon name="bin" /></button> : null}
         </li>)}
       </ul></section> : null}
     </div>

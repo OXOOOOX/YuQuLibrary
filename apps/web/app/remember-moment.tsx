@@ -1,5 +1,7 @@
 'use client';
 
+import { Icon } from './artwork';
+
 import { useEffect, useRef, useState } from 'react';
 import type { SavedItem } from '@yuqu/contracts';
 import { knowledgeApi, KnowledgeRequestError, time } from './knowledge-ui';
@@ -7,8 +9,8 @@ import { knowledgeApi, KnowledgeRequestError, time } from './knowledge-ui';
 interface Moment { mediaVersionId: string; positionMs: number; title: string }
 interface Attempt extends Moment { requestId: string }
 
-export function RememberMoment({ capture, available, busy, onSaved }: {
-  capture: () => Moment | null; available: boolean; busy: boolean; onSaved: () => void;
+export function RememberMoment({ capture, available, busy, onSaved, target }: {
+  target: string; capture: () => Moment | null; available: boolean; busy: boolean; onSaved: () => void;
 }) {
   const active = useRef<AbortController | null>(null);
   const retry = useRef<Attempt | null>(null);
@@ -39,7 +41,7 @@ export function RememberMoment({ capture, available, busy, onSaved }: {
       if (item.mediaVersionId !== mediaVersionId || item.source?.kind !== 'playback-moment' || item.source.positionMs !== positionMs) throw new Error();
       retry.current = null;
       lastSaved.current = { mediaVersionId, at: performance.now() };
-      setStatus('ready'); setNotice(`已记下${label}`); onSaved();
+      setStatus('ready'); setNotice(`已存到收藏 · ${label}`); onSaved();
     } catch (failure) {
       if (controller.signal.aborted) return;
       if (failure instanceof KnowledgeRequestError && failure.status >= 400 && failure.status < 500 && failure.status !== 408 && failure.status !== 429) {
@@ -53,10 +55,8 @@ export function RememberMoment({ capture, available, busy, onSaved }: {
   }
 
   return <div className="remember-moment">
-    <button type="button" disabled={busy || status === 'saving' || (!available && status !== 'retry')} onClick={() => { void remember(); }}>
-      <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="M5 3.5h10v13l-5-3.5-5 3.5z" strokeLinejoin="round" /></svg>
-      {status === 'saving' ? '正在记下…' : status === 'retry' ? '重试保存' : '记下刚才'}
-    </button>
+    <button type="button" disabled={busy || status === 'saving' || (!available && status !== 'retry')} onClick={() => { void remember(); }} data-action="" aria-label={status === 'saving' ? '正在记下…' : status === 'retry' ? '重试保存' : '记下刚才'}><Icon name={status === 'saving' ? 'spin' : status === 'retry' ? 'refresh' : 'save'} /></button>
     <span role="status">{notice}</span>
+    {!notice && target && <small>{target}</small>}
   </div>;
 }

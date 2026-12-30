@@ -7,7 +7,7 @@ export function time(ms: number): string {
   return `${prefix}:${String(seconds % 60).padStart(2, '0')}`;
 }
 export interface QuestionSelection { anchor: ChatAnchor; label: string; nonce: number; question?: string }
-export interface SourceLocation { mediaVersionId: string; title?: string; positionMs: number; nonce: number; audioAvailable?: boolean }
+export interface SourceLocation { segmentId?: string; mediaVersionId: string; title?: string; positionMs: number; nonce: number; audioAvailable?: boolean }
 export class KnowledgeRequestError extends Error {
   readonly status: number;
   constructor(message: string, status: number) { super(message); this.status = status; }

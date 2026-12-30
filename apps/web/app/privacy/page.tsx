@@ -1,3 +1,5 @@
+import { Icon } from '../artwork';
+import { ActionHints } from '../action-ui';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = {
@@ -7,7 +9,7 @@ export const metadata: Metadata = {
 
 export default function PrivacyPage() {
   return <main className="privacy-page">
-    <header><a href="/">鱼趣知识库</a><span className="muted">测试版 0.1.0</span></header>
+    <ActionHints /><header><strong>鱼趣知识库</strong><a href="/" data-action="" aria-label="返回鱼趣知识库"><Icon name="back" /></a><span className="muted">测试版 0.1.0</span></header>
     <article>
       <h1>隐私说明与数据管理</h1>
       <p className="muted">更新及生效日期：2026 年 12 月 29 日</p>
@@ -66,6 +68,6 @@ export default function PrivacyPage() {
         <p>功能或数据处理方式变化时，我们会更新本页及日期。新增数据用途、权限或外部处理服务时，会在相关功能中提供相应说明。</p>
       </section>
     </article>
-    <footer><a href="/">返回鱼趣知识库</a></footer>
+    <footer><a href="/" data-action="" aria-label="返回鱼趣知识库"><Icon name="back" /></a></footer>
   </main>;
 }

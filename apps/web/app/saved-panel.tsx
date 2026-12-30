@@ -1,5 +1,9 @@
 'use client';
 
+import { useDecision } from './action-ui';
+
+import { Icon } from './artwork';
+
 import { useEffect, useRef, useState } from 'react';
 import { PLAYBACK_MOMENT_WINDOW_MS, type SavedItem, type SavedItemsPage } from '@yuqu/contracts';
 import { knowledgeApi, time, type SourceLocation } from './knowledge-ui';
@@ -22,14 +26,14 @@ function SavedCard({ item, playbackBusy, play, locate, editing, note, busy, muta
     <div className="saved-heading"><strong>{item.mediaTitle}</strong><span className="muted">{label} · {anchorMs !== undefined ? time(anchorMs) : '整期'}</span></div>
     {item.content.question ? <p className="saved-question">{item.content.question}</p> : null}
     {momentMs !== null && !item.content.segments.length ? <p className="muted">已保存时间点，暂无对应文稿。</p> : <p className="saved-text">{item.content.text}</p>}
-    {item.content.citations.length ? <details><summary>查看保存时的引用（{item.content.citations.length}）</summary>
+    {item.content.citations.length ? <details><summary data-action="" aria-label={`查看保存时的引用（${item.content.citations.length}）`}><Icon name="cite" /></summary>
       {item.content.citations.map(citation => <blockquote key={`${item.id}:${citation.id}`}><span className="muted">[{citation.id}] {time(citation.startMs)}–{time(citation.endMs)}</span><p>{citation.text}</p>
-        <button className="text-button" disabled={playbackBusy || !item.audioAvailable} onClick={() => { void play(item.mediaVersionId, citation.startMs, citation.endMs); }}>回听这一段</button></blockquote>)}</details> : null}
+        <button className="text-button" disabled={playbackBusy || !item.audioAvailable} onClick={() => { void play(item.mediaVersionId, citation.startMs, citation.endMs); }} data-action="" aria-label="本机回听这一段"><Icon name="rewind" /></button></blockquote>)}</details> : null}
     {editing ? <form className="note-form" onSubmit={event => { event.preventDefault(); onSave(); }}><label className="field"><span>我的备注</span><textarea aria-label={`备注 ${item.mediaTitle}`} value={note} maxLength={4000} onChange={event => onNoteChange(event.target.value)} disabled={busy} rows={3} /></label>
-      <div className="source-actions"><button type="submit" disabled={mutating}>保存备注</button><button type="button" className="text-button" disabled={mutating} onClick={onCancel}>取消</button></div></form> : item.note ? <p className="saved-note">我的备注：{item.note}</p> : null}
-    <div className="source-actions"><button className="text-button" onClick={() => locate({ mediaVersionId: item.mediaVersionId, title: item.mediaTitle, positionMs: anchorMs ?? 0, nonce: Date.now(), audioAvailable: item.audioAvailable })}>回到来源</button>
-      {item.kind === 'excerpt' && replayStart !== undefined && replayEnd !== undefined && replayStart < replayEnd ? <button className="text-button" disabled={playbackBusy || !item.audioAvailable} onClick={() => { void play(item.mediaVersionId, replayStart, replayEnd); }}>回听片段</button> : null}
-      <button className="text-button" disabled={busy} onClick={onEdit}>编辑备注</button><button className="text-button" disabled={busy} onClick={onDelete}>删除收藏</button></div>
+      <div className="source-actions"><button type="submit" disabled={mutating} data-action="" aria-label="保存备注"><Icon name="confirm" /></button><button type="button" className="text-button" disabled={mutating} onClick={onCancel} data-action="" aria-label="取消"><Icon name="close" /></button></div></form> : item.note ? <p className="saved-note">我的备注：{item.note}</p> : null}
+    <div className="source-actions"><button className="text-button" onClick={() => locate({ mediaVersionId: item.mediaVersionId, title: item.mediaTitle, positionMs: anchorMs ?? 0, segmentId: momentMs === null ? item.content.segments[0]?.id : undefined, nonce: Date.now(), audioAvailable: item.audioAvailable })} data-action="" aria-label={'查看原文「' + item.mediaTitle + '」'}><Icon name="paper" /></button>
+      {item.kind === 'excerpt' && replayStart !== undefined && replayEnd !== undefined && replayStart < replayEnd ? <button className="text-button" disabled={playbackBusy || !item.audioAvailable} onClick={() => { void play(item.mediaVersionId, replayStart, replayEnd); }} data-action="" aria-label={'本机回听「' + item.mediaTitle + '」'}><Icon name="rewind" /></button> : null}
+      <button className="text-button" disabled={busy || editing} onClick={onEdit} data-action="" aria-label={editing ? '编辑中' : item.note ? '编辑备注' : '添加备注'}><Icon name="edit" /></button><button className="text-button" disabled={busy} onClick={onDelete} data-action="" aria-label={'删除收藏「' + item.mediaTitle + '」'}><Icon name="bin" /></button></div>
     {!item.audioAvailable ? <p className="muted">音频已清理，保存的内容仍可阅读。</p> : null}{error ? <p className="error" role="alert">{error}</p> : null}
   </article>;
 }
@@ -38,6 +42,7 @@ export function SavedPanel({ currentMediaId, refreshToken, enabled, playbackBusy
   currentMediaId?: string; refreshToken: number; enabled: boolean; playbackBusy: boolean;
   play: (mediaId: string, startMs: number, endMs: number) => Promise<void>; locate: (source: SourceLocation) => void;
 }) {
+  const { decide, decision } = useDecision();
   const [onlyCurrent, setOnlyCurrent] = useState(false);
   const [page, setPage] = useState<SavedItemsPage | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -92,7 +97,7 @@ export function SavedPanel({ currentMediaId, refreshToken, enabled, playbackBusy
       if (!mounted.current || controller.signal.aborted) return;
       mutationVersion.current++;
       setPage(value => value ? { ...value, items: value.items.map(item => item.id === updated.id ? updated : item) } : value);
-      setDraft(null); setMutationError(null); setRevision(value => value + 1);
+      setDraft(null); setMutationError(null); setNotice('备注已保存。'); setRevision(value => value + 1);
     } catch (failure) {
       if (mounted.current && !controller.signal.aborted) setMutationError({ id: current.item.id, message: failure instanceof Error ? failure.message : '收藏更新失败，请重试。' });
     } finally {
@@ -100,7 +105,7 @@ export function SavedPanel({ currentMediaId, refreshToken, enabled, playbackBusy
     }
   }
   async function deleteItem(item: SavedItem): Promise<void> {
-    if (request.current || !window.confirm('删除这条收藏和备注？原文与聊天记录会保留。')) return;
+    if (request.current || !await decide(`删除「${item.mediaTitle}」的这条收藏${item.note || draft?.item.id === item.id ? '和备注' : ''}？原文与聊天记录会保留。`)) return;
     const controller = new AbortController(); request.current = controller; setMutation({ id: item.id, operation: 'delete' }); setMutationError(null); setNotice('');
     mutationVersion.current++;
     try {
@@ -109,7 +114,7 @@ export function SavedPanel({ currentMediaId, refreshToken, enabled, playbackBusy
       mutationVersion.current++;
       setDraft(current => current?.item.id === item.id ? null : current);
       setPage(current => current ? { ...current, items: current.items.filter(value => value.id !== item.id) } : current);
-      setMutationError(null); setRevision(value => value + 1);
+      setMutationError(null); setNotice('收藏已删除，原文与聊天记录仍保留。'); setRevision(value => value + 1);
     } catch (failure) {
       if (mounted.current && !controller.signal.aborted) setMutationError({ id: item.id, message: failure instanceof Error ? failure.message : '收藏删除失败，请重试。' });
     } finally {
@@ -124,16 +129,16 @@ export function SavedPanel({ currentMediaId, refreshToken, enabled, playbackBusy
       onSave={() => { void saveDraft(); }} onCancel={cancelEdit} onDelete={() => { void deleteItem(item); }} />;
   }
   const draftInPage = draft && page?.items.some(item => item.id === draft.item.id);
-  return <section className="saved-panel" aria-label="收藏"><div className="panel-heading"><h2>收藏</h2><div className="section-tabs" aria-label="收藏范围">
-    <button aria-pressed={!onlyCurrent} onClick={() => setOnlyCurrent(false)}>全部收藏</button><button aria-pressed={onlyCurrent} disabled={!currentMediaId} onClick={() => setOnlyCurrent(true)}>本集收藏</button></div></div>
-    <p className="muted">收听时记下的片段、收藏的原文与回答都在这里。</p>
+  return <section className="saved-panel" aria-label="收藏">{decision}<div className="panel-heading"><h2>收藏</h2><div className="section-tabs" aria-label="收藏范围">
+    <button aria-pressed={!onlyCurrent} onClick={() => setOnlyCurrent(false)} data-action="" aria-label="全部收藏"><Icon name="list" /></button><button aria-pressed={onlyCurrent} disabled={!currentMediaId} onClick={() => setOnlyCurrent(true)} data-action="" aria-label="本集收藏"><Icon name="saved" /></button></div></div>
+    <p className="muted">查看原文不改变播放。本机回听会接管收听，之后可返回原位置。</p>
     {notice ? <p className="muted" role="status">{notice}</p> : null}{error ? <p className="error" role="alert">{error}</p> : null}
-    {!page ? error ? <div className="chat-empty"><p>收藏暂时读取失败。</p><button onClick={() => setRevision(value => value + 1)} disabled={busy}>重试读取</button></div> : <p className="muted">正在读取收藏…</p> : !page.items.length ? <div className="chat-empty"><strong>{previous.length ? '这一页已经没有收藏' : '把有用的内容留下来'}</strong><p>{previous.length ? '可以返回上一页继续查看。' : '收听时点“记下刚才”，也可以在文稿和回答中收藏。'}</p>{previous.length ? <button disabled={busy} onClick={() => { setCursor(previous.at(-1) ?? null); setPrevious(previous.slice(0, -1)); }}>返回上一页</button> : null}</div> : page.items.map(renderCard)}
+    {!page ? error ? <div className="chat-empty"><p>收藏暂时读取失败。</p><button onClick={() => setRevision(value => value + 1)} disabled={busy} data-action="" aria-label="重试读取"><Icon name="refresh" /></button></div> : <p className="muted">正在读取收藏…</p> : !page.items.length ? <div className="chat-empty"><strong>{previous.length ? '这一页已经没有收藏' : '把有用的内容留下来'}</strong><p>{previous.length ? '可以返回上一页继续查看。' : '收听时点“记下刚才”，也可以在文稿和回答中收藏。'}</p>{previous.length ? <button disabled={busy} onClick={() => { setCursor(previous.at(-1) ?? null); setPrevious(previous.slice(0, -1)); }} data-action="" aria-label="返回上一页"><Icon name="back" /></button> : null}</div> : page.items.map(renderCard)}
     {draft && !draftInPage ? <div className="saved-card"><div className="saved-heading"><strong>正在编辑：{draft.item.mediaTitle}</strong><span className="muted">这条收藏当前不在本页</span></div>
       <form className="note-form" onSubmit={event => { event.preventDefault(); void saveDraft(); }}><label className="field"><span>我的备注</span><textarea aria-label={`备注 ${draft.item.mediaTitle}`} value={draft.note} maxLength={4000} onChange={event => setDraft(current => current ? { ...current, note: event.target.value } : current)} disabled={mutation?.id === draft.item.id} rows={3} /></label>
-        <div className="source-actions"><button type="submit" disabled={Boolean(mutation)}>保存备注</button><button type="button" className="text-button" disabled={Boolean(mutation)} onClick={cancelEdit}>取消</button></div></form>
+        <div className="source-actions"><button type="submit" disabled={Boolean(mutation)} data-action="" aria-label="保存备注"><Icon name="confirm" /></button><button type="button" className="text-button" disabled={Boolean(mutation)} onClick={cancelEdit} data-action="" aria-label="取消"><Icon name="close" /></button></div></form>
       {mutationError?.id === draft.item.id ? <p className="error" role="alert">{mutationError.message}</p> : null}</div> : null}
-    {page && page.items.length > 0 && (previous.length > 0 || page.nextCursor) ? <div className="transcript-navigation"><button disabled={busy || !previous.length} onClick={() => { setCursor(previous.at(-1) ?? null); setPrevious(previous.slice(0, -1)); }}>上一页</button>
-      <button disabled={busy || !page.nextCursor} onClick={() => { setPrevious([...previous, cursor]); setCursor(page.nextCursor); }}>下一页</button></div> : null}
+    {page && page.items.length > 0 && (previous.length > 0 || page.nextCursor) ? <div className="transcript-navigation"><button disabled={busy || !previous.length} onClick={() => { setCursor(previous.at(-1) ?? null); setPrevious(previous.slice(0, -1)); }} data-action="" aria-label="上一页"><Icon name="back" /></button>
+      <button disabled={busy || !page.nextCursor} onClick={() => { setPrevious([...previous, cursor]); setCursor(page.nextCursor); }} data-action="" aria-label="下一页"><Icon name="next" /></button></div> : null}
   </section>;
 }

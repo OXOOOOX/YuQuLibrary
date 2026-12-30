@@ -1,5 +1,8 @@
 'use client';
 
+import { useDecision } from './action-ui';
+
+import { Icon } from './artwork';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { ProgressWrites, ReadingProgress } from './book-progress';
@@ -42,7 +45,7 @@ export function BookDirectory({ chapters, current, jump }: {
           const next = new Set(previous);
           if (next.has(n.id)) next.delete(n.id); else next.add(n.id);
           return next;
-        })}><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8">
+        })} data-action=""><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8">
             <path d={open ? 'M3 6l5 5 5-5' : 'M6 3l5 5-5 5'} />
           </svg></button>
         {row}
@@ -54,6 +57,8 @@ export function BookDirectory({ chapters, current, jump }: {
 
 type Slice = { index: number; start: number; number: number; lines: string[] };
 type ReaderProps = {
+  preferences: { size: number }; interrupted?: BookPosition;
+  moved: (at: BookPosition) => void;
   book: Book; copy: Awaited<ReturnType<typeof openCopy>>; close: () => void;
   persist: (position: BookPosition, signal: AbortSignal) => Promise<void>;
 };
@@ -62,32 +67,42 @@ function visible(box: HTMLElement) {
   const top = box.getBoundingClientRect().top + 8;
   return Array.from(box.querySelectorAll<HTMLElement>('[data-offset]')).find(node => node.getBoundingClientRect().bottom > top);
 }
-export function BookReader({ book, copy, close, persist }: ReaderProps) {
+export function BookReader({ book, copy, close, persist, preferences, interrupted, moved }: ReaderProps) {
   const { chapters } = copy;
+  const initial = interrupted ?? book.progress ?? undefined;
   const slots = useMemo(() => readingSlots(chapters), [chapters]);
   const rendered = useRef<Slice[]>([]);
   const resizing = useRef(false);
   const box = useRef<HTMLDivElement>(null), pending = useRef<AbortController | null>(null);
+  const { decide, decision } = useDecision();
   const [slices, setSlices] = useState<Slice[]>([]);
-  const [current, setCurrent] = useState(book.progress?.chapterIndex ?? 0);
+  const [current, setCurrent] = useState(initial?.chapterIndex ?? 0);
   const [directory, setDirectory] = useState(false);
+  const directoryButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (directory) {
+      const active = box.current?.parentElement?.querySelector<HTMLElement>('[aria-current="location"]');
+      active?.focus({ preventScroll: true });
+    }
+  }, [directory]);
   const [loadError, setLoadError] = useState(false);
-  const [saveError, setSaveError] = useState(false);
-  const [size, setSize] = useState(18), [speed, setSpeed] = useState(0);
-  const [progress] = useState(() => new ReadingProgress(book.progress ?? undefined));
-  const [writes] = useState(() => new ProgressWrites());
+  const [saveError, setSaveError] = useState(!!interrupted);
+  const [size, setSize] = useState(preferences.size), [speed, setSpeed] = useState(0);
+  const [progress] = useState(() => new ReadingProgress(initial));
+  const [writes] = useState(() => new ProgressWrites(interrupted));
   const center = useRef(-1), saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const live = useRef(false);
+  const session = useRef(new AbortController());
   function save(retry = false) {
     clearTimeout(saveTimer.current);
     return writes.flush(async next => {
-      if (live.current) await persist(next, AbortSignal.timeout(8000));
+      if (live.current) await persist(next, AbortSignal.any([session.current.signal, AbortSignal.timeout(8000)]));
     }, failed => { if (live.current) setSaveError(failed); }, retry);
   }
   async function back() {
     setSpeed(0);
     if (writes.needsRetry) {
-      if (window.confirm('阅读进度未保存。确定放弃本次进度并返回书架？取消可留在当前位置重试。')) close();
+      if (await decide('「' + book.title + '」的阅读进度未保存。放弃本次进度并返回书架？取消后可重试。')) close();
       return;
     }
     await save();
@@ -140,7 +155,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     const at = locationOf(anchor), number = Number(anchor.dataset.slice);
     setCurrent(at.chapterIndex);
     if (progress.observe(at, viewport.scrollTop, source)) {
-      writes.move(at);
+      writes.move(at); moved(at);
       clearTimeout(saveTimer.current); saveTimer.current = setTimeout(save, 350);
     }
     if (Math.abs(center.current - number) >= 2 && !pending.current) void load(number);
@@ -170,6 +185,7 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
       center.current = number;
       flushSync(() => { setSlices(next); if (target) setDirectory(false); setLoadError(false); });
       if (target) {
+        if (selected || !pinned.current) viewport.focus({ preventScroll: true });
         pinned.current = null;
         const element = viewport.querySelector<HTMLElement>('[data-chapter="' + target.chapterIndex + '"][data-offset="' + target.offset + '"]');
         if (element) viewport.scrollTop += element.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
@@ -190,12 +206,13 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
     if (page >= 0) void load(page, at, selected);
   }
   useEffect(() => {
+    session.current = new AbortController();
     live.current = true;
-    jump(book.progress ?? { chapterIndex: 0, offset: 0 });
+    jump(initial ?? { chapterIndex: 0, offset: 0 });
     const flush = () => { void save(); };
     window.addEventListener('pagehide', flush);
     return () => {
-      live.current = false; pending.current?.abort(); window.removeEventListener('pagehide', flush); clearTimeout(saveTimer.current);
+      live.current = false; session.current.abort(); pending.current?.abort(); window.removeEventListener('pagehide', flush); clearTimeout(saveTimer.current);
     };
   }, []);
   useEffect(() => {
@@ -216,25 +233,39 @@ export function BookReader({ book, copy, close, persist }: ReaderProps) {
   }, [speed, directory]);
   const chapter = chapters[current];
   const context = chapter.path?.slice(0, -1).map(n => n.title).join(' / ') || chapter.volume;
-  return <section className="book-reader" aria-label="书籍阅读">
+  return <section className="book-reader" aria-label="书籍阅读" onKeyDown={event => {
+    if (event.key === 'Escape' && directory) {
+      setDirectory(false);
+      directoryButton.current?.focus();
+    }
+  }}>
+    {decision}
     <div className="book-tools">
-      <button onClick={() => void back()}>返回书架</button>
+      <button aria-label="返回书架" title="返回书架" onClick={() => void back()} data-action=""><Icon name="back" /></button>
       <strong>{book.title}</strong>
-      <button aria-expanded={directory} onClick={() => setDirectory(!directory)}>{directory ? '收起目录' : '目录'}</button>
+      <button ref={directoryButton} title={directory ? '收起目录' : '目录'} aria-label={directory ? '收起目录' : '目录'} aria-expanded={directory} onClick={() => setDirectory(!directory)} aria-controls="book-content" data-action=""><Icon name={directory ? 'close' : 'tree'} /></button>
     </div>
     <div className="book-tools">
       <div className="book-location">
         <span>{context}</span>
         <span>{current + 1} / {chapters.length} · {chapter.title}</span>
       </div>
-      <select aria-label="字号" value={size} onChange={e => setSize(Number(e.target.value))}>
-        {[16,18,21,24,28].map(v => <option key={v} value={v}>字号 {v}</option>)}</select>
-      <select aria-label="滚动速度" value={speed} onChange={e => setSpeed(Number(e.target.value))}>
-        <option value="0">手动滚动</option><option value="16">慢速</option><option value="32">中速</option><option value="56">快速</option></select>
+      <label className="reading-tool" title="字号"><Icon name="font" /><select aria-label="字号" value={size} onChange={e => {
+        preferences.size = Number(e.target.value); setSize(preferences.size);
+      }}>
+        {[16,18,21,24,28].map(v => <option key={v} value={v}>{v}</option>)}</select>
+      </label>
+      <label className="reading-tool roll-mode" title="滚动速度">
+        <span aria-hidden="true"><Icon name={speed ? 'speed' : 'hand'} />{speed || null}<Icon name="down" /></span>
+        <select aria-label="滚动速度" value={speed} onChange={e => setSpeed(Number(e.target.value))}>
+          <option value="0">手动滚动</option><option value="16">慢速 · 16 像素/秒</option>
+          <option value="32">中速 · 32 像素/秒</option><option value="56">快速 · 56 像素/秒</option>
+        </select>
+      </label>
     </div>
-    {loadError ? <p role="alert" className="error">{invalidCopy} <button onClick={() => jump({ chapterIndex: current, offset: 0 })}>重试</button></p> : null}
-    {saveError ? <p role="alert" className="error">阅读进度未保存。可重试或返回书架时放弃本次进度。 <button onClick={() => void save(true)}>重试</button></p> : null}
-    <div className="book-view">
+    {loadError ? <p role="alert" className="error">{invalidCopy} <button onClick={() => jump(initial && initial.chapterIndex === current ? initial : { chapterIndex: current, offset: 0 })} data-action="" aria-label="重试读取正文"><Icon name="refresh" /></button></p> : null}
+    {saveError ? <p role="alert" className="error">阅读进度未保存。可重试或返回书架时放弃本次进度。 <button onClick={() => void save(true)} data-action="" aria-label="重试保存进度"><Icon name="refresh" /></button></p> : null}
+    <div id="book-content" className="book-view">
       {directory ? <BookDirectory chapters={chapters} current={current} jump={chapterIndex => jump({ chapterIndex, offset: 0 }, true)} /> : null}
       <div ref={box} tabIndex={0} aria-label="连续正文" className="book-paper" style={{ fontSize: size }}
         onWheel={beginScroll} onPointerDown={beginScroll} onTouchMove={beginScroll}

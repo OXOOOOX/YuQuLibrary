@@ -1,5 +1,7 @@
 'use client';
 
+import { Icon } from './artwork';
+
 import { useEffect, useRef, useState } from 'react';
 import type { ProbeEvent } from '@yuqu/contracts';
 
@@ -45,10 +47,10 @@ export function ConnectionProbe() {
     };
   }
 
-  return <details><summary>连接验证</summary><div className="diagnostics">
+  return <details><summary data-action="" aria-label="连接验证"><Icon name="scan" /></summary><div className="diagnostics">
     <p>开发测试事件每秒一条，每 15 秒重连一次；只验证传输，不包含用户数据。</p>
     <p role="status">{status}</p>
     <p data-testid="probe-stats">已收 {stats.count} · 最新 {stats.last} · 重连 {stats.reconnects} · 缺口 {stats.gaps} · 重复 {stats.duplicates} · 重置 {stats.resets}</p>
-    <button onClick={toggle}>{active ? '断开连接' : '测试事件连接'}</button>
+    <button onClick={toggle} data-action="" aria-label={active ? '断开连接' : '测试事件连接'}><Icon name="refresh" /></button>
   </div></details>;
 }

@@ -1,3 +1,4 @@
+import { Icon } from './artwork';
 import { useEffect, useRef, type KeyboardEvent, type PointerEvent, type RefObject } from 'react';
 import type { TranscriptPage } from '@yuqu/contracts';
 import { time } from './knowledge-ui';
@@ -7,8 +8,8 @@ interface Press {
   hold: ReturnType<typeof setTimeout>; edge?: ReturnType<typeof setInterval>; page: TranscriptPage;
 }
 
-export function TranscriptSentences({ page, list, currentId, searchId, chapterId, selected, audioAvailable, playbackBusy, onRange, onSelect, onPlay }: {
-  page: TranscriptPage; list: RefObject<HTMLOListElement | null>; currentId?: string; searchId?: string; chapterId?: string;
+export function TranscriptSentences({ page, list, currentId, sourceId, searchId, chapterId, selected, audioAvailable, playbackBusy, onRange, onSelect, onPlay }: {
+  page: TranscriptPage; list: RefObject<HTMLOListElement | null>; currentId?: string; sourceId?: string; searchId?: string; chapterId?: string;
   selected: readonly string[]; audioAvailable: boolean; playbackBusy: boolean;
   onRange: (page: TranscriptPage, first: number, last: number) => void; onSelect: (index: number) => void; onPlay: (ms: number) => void;
 }) {
@@ -81,7 +82,7 @@ export function TranscriptSentences({ page, list, currentId, searchId, chapterId
     onContextMenu={event => { if (press.current || suppressClick.current) event.preventDefault(); }}>
     {page.segments.map((segment, index) => {
       const checked = selected.includes(segment.id);
-      const context = searchId === segment.id ? '搜索命中' : chapterId === segment.id ? '章节起点' : '';
+      const context = sourceId === segment.id ? '原文位置' : searchId === segment.id ? '搜索命中' : chapterId === segment.id ? '章节起点' : '';
       return <li key={segment.id} data-segment-id={segment.id} tabIndex={-1}
         aria-current={currentId === segment.id ? 'time' : undefined} className={`${checked ? 'selected-segment' : ''} ${context ? 'context-hit' : ''}`}>
         <button type="button" className="sentence-action" aria-pressed={selected.length ? checked : undefined}
@@ -95,7 +96,7 @@ export function TranscriptSentences({ page, list, currentId, searchId, chapterId
           }}>
           <span className="transcript-time">{time(segment.startMs)}</span>
           <span className="sentence-text">{context ? <small className="context-hit-label">{context}</small> : null}{segment.text}</span>
-          <span className="sentence-check" aria-hidden="true">{checked ? '✓' : ''}</span>
+          <span className="sentence-check" aria-hidden="true">{checked && <Icon name="confirm" />}</span>
         </button></li>;
     })}
   </ol>;

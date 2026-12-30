@@ -91,3 +91,21 @@ test('an older response cannot clear the warning or close the reader over newer 
   await writes.flush(async () => {}, show, true);
   assert.equal(alerts.at(-1), false);
 });
+
+test('revalidating an interrupted book reopens the pending position but cannot silently publish it', async () => {
+  const writes = new ProgressWrites(at(4, 7)), requests = [];
+  const record = async pos => { requests.push(pos); };
+  await writes.flush(record, assert.fail);
+  assert.deepEqual(requests, []);
+  assert.equal(writes.needsRetry, true);
+  await Promise.all([writes.flush(record, () => {}, true), writes.flush(record, () => {}, true)]);
+  assert.deepEqual(requests, [at(4, 7)]);
+  assert.equal(writes.unsaved, false);
+});
+
+test('moving backwards after revalidation supersedes the interrupted coordinate', async () => {
+  const writes = new ProgressWrites(at(4, 7)), requests = [];
+  writes.move(at(1));
+  await writes.flush(async pos => { requests.push(pos); }, () => {});
+  assert.deepEqual(requests, [at(1)]);
+});

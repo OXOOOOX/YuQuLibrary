@@ -1,6 +1,9 @@
+import { DEBUG } from 'BuildProfile';
 import { ChatAnchor, ChatRetrieval, SearchPage, SearchResult, SavedSource, SavedItem, SavedPage, SaveRequest, NoteRequest, ReplayPoint, KnowledgeSegment } from './KnowledgeTypes';
 import { Chapter, ChaptersPage, ChapterDocument, ChapterRequest } from './ChapterTypes';
 import { SummaryPart, SummaryDocument, SummaryResult, SummariesPage, SummaryEvidence, SummaryRequest, SummaryTopicPage, SummaryTopic, SummaryTopicPoint } from './SummaryTypes';
+import { BookError, BOOK_DIRECTORY_BYTES, directoryTooLarge } from './BookFile';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { EventStream, StreamEvent, StreamState } from './EventStream';
@@ -109,6 +112,16 @@ export interface ChatTurn {
   id: string; sequence: number; question: string; answer: string; status: string;
   positionMs: number; scope: string; createdAt: string; error: string | null; citations: ChatCitation[];
   parentTurnId?: string | null; topicRootTurnId?: string; anchor?: ChatAnchor | null; retrieval?: ChatRetrieval | null;
+}
+interface SessionDraft {
+  text: string;
+  scope: string;
+  anchor: ChatAnchor | null;
+  parent: string;
+  label: string;
+  pending: ChatRequest | null;
+  unconfirmed: boolean;
+  error: string;
 }
 interface ChatRequest { requestId: string; question: string; anchor?: ChatAnchor; parentTurnId?: string; }
 
@@ -219,6 +232,7 @@ export interface AccountViewState {
   loggedIn: boolean;
   busy: boolean;
   restoring: boolean;
+  logoutCleanup: string;
   email: string;
   baseUrl: string;
   challengeReady: boolean;
@@ -273,6 +287,7 @@ export class AccountSync {
   private challengeExpiresAt: number = 0;
   private busy: boolean = false;
   private restoring: boolean = false;
+  private logoutCleanup: string = '';
   private hint: string = '';
   private error: string = '';
   // Keep transient background transport failures separate from explicit user
@@ -340,6 +355,7 @@ export class AccountSync {
   private chatBefore: number | null = null;
   private chatNextBefore: number | null = null;
   private chatGeneration: number = 0;
+  private sessionDrafts: Map<string, SessionDraft> = new Map<string, SessionDraft>();
   private chatMediaId: string = '';
   private lastChatRefresh: number = 0;
   private chatDraft: string = '';
@@ -437,7 +453,7 @@ export class AccountSync {
 
   static getInstance(): AccountSync { return AccountSync.instance; }
 
-  async initialize(): Promise<void> {
+  async initialize(filesDir: string = ''): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
     this.player.setPlaybackPermission(() => this.mayControl(), () => this.controlsCurrentMedia());
@@ -447,18 +463,34 @@ export class AccountSync {
     this.restoring = true;
     this.emit();
     try {
+      let pending: boolean = false;
+      try {
+        if (!DEBUG && !filesDir) throw new Error('应用目录不可用');
+        if (filesDir) {
+          this.vault.configure(filesDir);
+          pending = this.vault.cleanupPending();
+        }
+      } catch {
+        this.logoutCleanup = 'failed';
+        this.error = '无法确认本机退出状态。请解锁设备，重试清理后重新登录。';
+        return;
+      }
+      if (this.logoutCleanup || pending) {
+        await this.clearStoredSession(lifecycle);
+        return;
+      }
       const stored: StoredSession | undefined = await this.vault.load();
       if (!this.live(lifecycle) || stored === undefined) return;
       const base: string = this.validateBase(stored.baseUrl);
       const reply: ApiReply = await this.request(base, '/api/auth/me', http.RequestMethod.GET, '', stored.token);
       if (!this.live(lifecycle)) return;
       this.installProfile(reply, stored.token, base);
-      this.hint = '已恢复登录；点击“在此设备播放”后才会播放';
+      this.hint = '已恢复登录，当前仅跟随进度';
       await this.beginFollowing(lifecycle);
     } catch (error) {
       if (!this.live(lifecycle)) return;
-      this.error = (error as Error).message || '暂时无法恢复登录，请检查连接';
-      if (error instanceof ApiFailure && error.status === 401) await this.vault.clear();
+      this.error = error instanceof ApiFailure ? error.message : '暂时无法恢复登录，请检查连接或重新登录。';
+      if (error instanceof ApiFailure && error.status === 401) await this.clearStoredSession(lifecycle);
     } finally {
       if (this.live(lifecycle)) { this.restoring = false; this.emit(); }
     }
@@ -493,6 +525,13 @@ export class AccountSync {
       else if (stale) syncStatus = '离线或进度已过期，等待重新确认';
       else if (this.streamStatus === 'retrying' || this.streamStatus === 'connecting') syncStatus = '正在恢复事件连接';
       else syncStatus = owner ? '此设备播放 · 已同步' : '跟随云端进度 · 本机静音';
+    }
+    let momentHint: string = this.momentSavedAt > 0 && Date.now() - this.momentSavedAt >= 5000 ? '' : this.momentFeedback;
+    if (!momentHint && snapshot && this.readingItem && this.readingItem.mediaVersionId !== snapshot.mediaVersionId) {
+      momentHint = '记下刚才 · 《' + (snapshot.title || '当前节目') + '》 ' + this.timeLabel(positionMs);
+    }
+    if (snapshot && !owner && stale && !this.momentBusy) {
+      momentHint = this.pendingMoment ? momentHint + '，待进度同步后重试' : '播放进度待同步，暂不能记下刚才';
     }
     return {
       title: loggedIn ? snapshot?.title ?? '正在读取内容' : local.title,
@@ -552,9 +591,9 @@ export class AccountSync {
       savedError: this.savedError, savedCanNext: this.savedCursor !== null, savedThisEpisode: this.savedThisEpisode,
       canRememberMoment: momentReady && !this.momentBusy && Date.now() - this.momentSavedAt >= 1000,
       momentButtonLabel: this.momentBusy ? '正在记下…' : this.pendingMoment === null ? '记下刚才' : '重试记下',
-      momentFeedback: this.momentSavedAt > 0 && Date.now() - this.momentSavedAt >= 5000 ? '' : this.momentFeedback,
+      momentFeedback: momentHint,
       replayReturnLabel: this.replayPoint === null ? '' : `在本机返回 ${this.timeLabel(this.replayPoint.positionMs)}`,
-      loggedIn: loggedIn, busy: this.busy, restoring: this.restoring, email: this.accountEmail,
+      loggedIn: loggedIn, busy: this.busy, logoutCleanup: this.logoutCleanup, restoring: this.restoring, email: this.accountEmail,
       baseUrl: this.baseUrl, challengeReady: this.challengeId.length > 0 && Date.now() < this.challengeExpiresAt,
       captchaId: this.captchaId, captchaPrompt: this.captchaPrompt,
       captchaReady: this.captchaId.length > 0 && Date.now() < this.captchaExpiresAt,
@@ -570,6 +609,13 @@ export class AccountSync {
     };
   }
 
+  loginTargetChanged(): void {
+    if (this.profile || this.busy || this.logoutCleanup) return;
+    this.challengeId = ''; this.challengeEmail = ''; this.challengeBaseUrl = '';
+    this.hint = ''; this.error = '';
+    this.invalidateCaptcha();
+  }
+
   invalidateCaptcha(): void {
     this.captchaId = ''; this.captchaPrompt = ''; this.captchaEmail = '';
     this.captchaBaseUrl = ''; this.captchaExpiresAt = 0;
@@ -577,7 +623,7 @@ export class AccountSync {
   }
 
   async requestCaptcha(baseUrl: string, email: string): Promise<void> {
-    if (this.busy || this.restoring || this.profile !== undefined) return;
+    if (this.busy || this.restoring || this.logoutCleanup || this.profile !== undefined) return;
     const lifecycle: number = ++this.lifecycle;
     this.busy = true; this.error = '';
     this.invalidateCaptcha();
@@ -603,7 +649,7 @@ export class AccountSync {
   }
 
   async requestCode(baseUrl: string, email: string, captchaAnswer: string): Promise<void> {
-    if (this.busy || this.restoring || this.profile !== undefined) return;
+    if (this.busy || this.restoring || this.logoutCleanup || this.profile !== undefined) return;
     const lifecycle: number = ++this.lifecycle;
     this.busy = true;
     this.error = '';
@@ -635,7 +681,7 @@ export class AccountSync {
   }
 
   async verifyCode(baseUrl: string, email: string, code: string): Promise<void> {
-    if (this.busy || this.restoring || this.profile !== undefined) return;
+    if (this.busy || this.restoring || this.logoutCleanup || this.profile !== undefined) return;
     const lifecycle: number = ++this.lifecycle;
     this.busy = true;
     this.error = '';
@@ -659,8 +705,7 @@ export class AccountSync {
       await this.vault.save({ token: token, baseUrl: base });
       if (!this.live(lifecycle)) return;
       this.installProfile(reply, token, base);
-      this.challengeId = '';
-      this.hint = '已登录；两端默认跟随，点击“在此设备播放”开始收听';
+      this.hint = '已登录，当前仅跟随进度';
       await this.beginFollowing(lifecycle);
     } catch (error) {
       if (this.live(lifecycle)) this.error = (error as Error).message;
@@ -669,22 +714,48 @@ export class AccountSync {
     }
   }
 
+  private async clearStoredSession(lifecycle: number): Promise<void> {
+    this.logoutCleanup = 'clearing';
+    this.emit();
+    try {
+      await this.vault.clear();
+      if (this.live(lifecycle)) this.logoutCleanup = '';
+    } catch {
+      if (this.live(lifecycle)) {
+        this.logoutCleanup = 'failed';
+        this.hint = '';
+        this.error = '本机退出尚未完成，请先解锁设备并重试清理，完成前请勿关闭应用。';
+      }
+    } finally {
+      if (this.live(lifecycle)) this.emit();
+    }
+  }
+
+  async retryLogoutCleanup(): Promise<void> {
+    if (this.logoutCleanup !== 'failed' || this.profile || this.restoring) return;
+    this.error = '';
+    await this.clearStoredSession(this.lifecycle);
+    if (!this.logoutCleanup && !this.profile) {
+      this.hint = '本机登录信息已清除';
+      this.emit();
+    }
+  }
+
   async logout(): Promise<void> {
+    if (this.logoutCleanup) return;
     const token: string = this.token;
     const base: string = this.baseUrl;
     const lifecycle: number = ++this.lifecycle;
     this.clearAccount();
-    this.hint = '已退出登录';
-    this.emit();
-    const clear: Promise<void> = this.vault.clear().catch((_error: Error) => {
-      if (this.live(lifecycle)) this.error = '安全存储清理失败，请重试退出登录';
-    });
+    this.hint = '';
+    const clear: Promise<void> = this.clearStoredSession(lifecycle);
     await this.player.pause();
     await clear;
+    if (this.live(lifecycle) && !this.logoutCleanup) this.hint = '已退出登录';
     if (token.length > 0) {
       try { await this.request(base, '/api/auth/logout', http.RequestMethod.POST, '{}', token); }
       catch (_error) {
-        if (this.live(lifecycle)) this.hint = '本机已退出；服务器暂未确认会话撤销';
+        if (this.live(lifecycle) && !this.logoutCleanup) this.hint = '本机已退出，服务器暂未确认会话撤销';
       }
     }
     if (this.live(lifecycle)) this.emit();
@@ -743,7 +814,7 @@ export class AccountSync {
       await this.player.pause();
       this.assertControl(lifecycle, epoch);
       await this.player.loadMedia(snapshot.contentId, snapshot.mediaVersionId, snapshot.title ?? '鱼趣音频',
-        snapshot.mediaVersionId === 'fixture-pcm-v1' ? '' : this.baseUrl, this.token, snapshot.durationMs);
+        DEBUG && snapshot.mediaVersionId === 'fixture-pcm-v1' ? '' : this.baseUrl, this.token, snapshot.durationMs);
       this.assertControl(lifecycle, epoch);
       await this.waitReady(lifecycle, epoch, snapshot.mediaVersionId);
       const position: number = this.projectPosition(snapshot);
@@ -937,7 +1008,7 @@ export class AccountSync {
     if (open) void this.refreshLibrary();
   }
 
-  selectReading(mediaId: string): void {
+  selectReading(mediaId: string, atMs: number = -1): void {
     this.readingIntentEpoch++;
     if (!this.profile) return;
     const item: LibraryItem | undefined = this.libraryItems.find((value: LibraryItem) => value.mediaVersionId === mediaId);
@@ -946,11 +1017,9 @@ export class AccountSync {
     this.readingItem = item;
     this.syncSavedFilter();
     this.clearTranscript();
-    this.clearChat();
-    this.chatMediaId = item.mediaVersionId;
-    this.chatScope = 'all';
+    this.switchChatMedia(item.mediaVersionId);
     this.transcriptOpen = true;
-    void this.refreshTranscript();
+    void this.refreshTranscript(false, atMs);
     void this.refreshChat();
     this.emit();
   }
@@ -960,8 +1029,7 @@ export class AccountSync {
     this.readingItem = null;
     this.syncSavedFilter();
     this.clearTranscript();
-    this.clearChat();
-    this.chatMediaId = this.contentMediaId();
+    this.switchChatMedia(this.contentMediaId());
     if (hint.length > 0) this.hint = hint;
     void this.refreshTranscript();
     void this.refreshChat();
@@ -1063,6 +1131,8 @@ export class AccountSync {
 
   private readingRemoved(error: Error, mediaId: string): boolean {
     if (error instanceof ApiFailure && error.status === 404 && this.readingItem?.mediaVersionId === mediaId) {
+      this.sessionDrafts.delete(mediaId);
+      this.clearChat();
       this.returnToCurrent('这期资料已删除，已返回当前节目');
       void this.refreshLibrary();
       return true;
@@ -1072,7 +1142,12 @@ export class AccountSync {
 
   setTranscriptOpen(open: boolean): void {
     this.transcriptOpen = open;
-    if (!open) { this.transcriptGeneration++; this.transcriptBusy = false; this.setChaptersOpen(false); this.setSummariesOpen(false); }
+    if (!open) {
+      this.readingIntentEpoch++;
+      this.transcriptGeneration++; this.transcriptBusy = false;
+      if (this.searchView || this.searchBusy) this.clearSearch();
+      this.setChaptersOpen(false); this.setSummariesOpen(false);
+    }
     else void this.refreshTranscript();
     this.emit();
   }
@@ -1223,15 +1298,18 @@ export class AccountSync {
     this.chatError = '';
   }
   askNow(question: string = ''): void {
-    if (this.chatBusy) return;
+    if (this.chatBusy || this.chatUnconfirmed || (question.length > 0 && this.chatDraft.length > 0)) return;
+    if (this.readingItem !== null) {
+      this.returnToCurrent();
+      if (this.chatDraft.length > 0) return;
+    }
     const draft: string = question.length > 0 ? question : this.chatDraft;
-    if (this.readingItem !== null) this.returnToCurrent();
     this.parentTurnId = ''; this.draftAnchor = null; this.anchorLabel = '';
     this.chatDraft = draft; this.chatScope = 'near'; this.chatPending = null; this.chatUnconfirmed = false;
     this.captureAnchor(); this.setChatOpen(true); this.emit();
   }
   askRetrieval(): void {
-    if (this.chatBusy || this.profile === undefined || this.contentMediaId().length === 0) return;
+    if (this.chatBusy || this.chatUnconfirmed || this.profile === undefined || this.contentMediaId().length === 0) return;
     this.parentTurnId = '';
     this.chatScope = 'retrieval';
     this.draftAnchor = { kind: 'retrieval' };
@@ -1240,7 +1318,7 @@ export class AccountSync {
     this.setChatOpen(true); this.emit();
   }
   followTurn(turnId: string): void {
-    if (this.chatBusy) return;
+    if (this.chatBusy || this.chatUnconfirmed) return;
     const turn: ChatTurn | undefined = this.chatTurns.find((value: ChatTurn) => value.id === turnId && value.status === 'complete');
     if (turn === undefined) return;
     if (turn.scope === 'retrieval' && turn.retrieval?.status === 'no-evidence') return;
@@ -1255,7 +1333,7 @@ export class AccountSync {
     this.chatPending = null; this.chatUnconfirmed = false; this.emit();
   }
   askCitation(turnId: string, citationId: string): void {
-    if (this.chatBusy) return;
+    if (this.chatBusy || this.chatUnconfirmed) return;
     const turn: ChatTurn | undefined = this.chatTurns.find((value: ChatTurn) => value.id === turnId);
     const citation: ChatCitation | undefined = turn?.citations.find((value: ChatCitation) => value.id === citationId);
     if (citation === undefined) return;
@@ -1289,7 +1367,7 @@ export class AccountSync {
     this.transcriptError = message; this.emit();
   }
   askSelection(): void {
-    if (this.selectedAnchor === null || this.chatBusy) return;
+    if (this.selectedAnchor === null || this.chatBusy || this.chatUnconfirmed) return;
     this.draftAnchor = JSON.parse(JSON.stringify(this.selectedAnchor)) as ChatAnchor;
     this.parentTurnId = ''; this.chatScope = 'selection'; this.chatPending = null; this.chatUnconfirmed = false;
     this.anchorLabel = `已固定 ${this.selectedSegments.length} 段 · ${this.timeLabel(this.selectedSegments[0].startMs)}`;
@@ -1720,7 +1798,7 @@ export class AccountSync {
     finally { if (epoch === this.knowledgeEpoch) this.searchBusy = false; this.emit(); }
   }
   askSearchResult(result: SearchResult): void {
-    if (this.searchPage === null || this.chatBusy) return;
+    if (this.searchPage === null || this.chatBusy || this.chatUnconfirmed) return;
     this.draftAnchor = { kind: 'transcript-selection', transcriptJobId: this.searchPage.snapshot.transcriptJobId,
       throughMs: this.searchPage.snapshot.throughMs, segmentIds: [result.id] };
     this.parentTurnId = ''; this.chatScope = 'selection'; this.chatPending = null; this.chatUnconfirmed = false;
@@ -1781,8 +1859,10 @@ export class AccountSync {
       throughMs: this.selectedAnchor.throughMs, segmentIds: this.selectedAnchor.segmentIds?.slice() };
     await this.saveSource(source);
   }
-  async rememberMoment(): Promise<void> {
+  async rememberMoment(expectedMediaId: string = '', retry?: boolean): Promise<void> {
     const playback: AccountViewState = this.getSnapshot();
+    if ((expectedMediaId && expectedMediaId !== playback.mediaVersionId) ||
+      (retry !== undefined && retry !== (this.pendingMoment !== null))) return;
     if (!playback.canRememberMoment) return;
     const positionMs: number = this.pendingMoment?.source.positionMs ?? Math.round(playback.positionMs);
     const pending: SaveRequest = this.pendingMoment ?? { requestId: util.generateRandomUUID(), mediaVersionId: playback.mediaVersionId,
@@ -1801,13 +1881,13 @@ export class AccountSync {
       if (this.savedMediaId.length === 0 || this.savedMediaId === item.mediaVersionId) {
         this.savedItems = [item].concat(this.savedItems.filter((row: SavedItem) => row.id !== item.id));
       }
-      this.momentFeedback = `已记下 ${this.timeLabel(positionMs)} · 已放入收藏`;
+      this.momentFeedback = `已记下 ${this.timeLabel(positionMs)} · 《${playback.title}》已放入收藏`;
       this.momentSavedAt = Date.now(); this.pendingMoment = null;
     } catch (error) {
       if (this.pendingMoment !== pending) return;
       if (error instanceof ApiFailure && [400, 403, 404, 409, 422].includes(error.status)) {
         this.pendingMoment = null; this.momentFeedback = error.message;
-      } else this.momentFeedback = `${this.timeLabel(positionMs)} 保存未确认，可重试`;
+      } else this.momentFeedback = `《${playback.title}》${this.timeLabel(positionMs)} 保存未确认，重试仍记此处`;
     }
     this.momentBusy = false; this.emit();
   }
@@ -1881,16 +1961,15 @@ export class AccountSync {
     if (!this.profile) return;
     const intent: number = ++this.readingIntentEpoch;
     const lifecycle: number = this.lifecycle, syncEpoch: number = this.syncEpoch;
-    const libraryWasOpen: boolean = this.libraryOpen;
-    this.libraryOpen = true;
-    await this.refreshLibrary();
+    await this.refreshLibrary(false, true);
     if (!this.syncLive(lifecycle, syncEpoch) || intent !== this.readingIntentEpoch) return;
-    this.libraryOpen = libraryWasOpen;
-    this.selectReading(item.mediaVersionId);
-    if (this.contentMediaId() !== item.mediaVersionId) { this.savedError = '来源资料已删除或尚未加载'; this.emit(); return; }
+    if (!this.libraryItems.some((row: LibraryItem) => row.mediaVersionId === item.mediaVersionId)) {
+      this.savedError = '来源资料已删除或尚未加载'; this.emit(); return;
+    }
+    this.savedError = '';
     const first: KnowledgeSegment | undefined = item.content.segments[0] ?? item.content.citations[0];
-    if (item.source.kind === 'playback-moment' && item.source.positionMs !== undefined) await this.showContext(item.source.positionMs);
-    else if (first !== undefined) await this.showContext(first.startMs);
+    const position: number = item.source.kind === 'playback-moment' ? (item.source.positionMs ?? -1) : (first?.startMs ?? -1);
+    this.selectReading(item.mediaVersionId, position);
   }
 
   setChatOpen(open: boolean): void {
@@ -1899,8 +1978,14 @@ export class AccountSync {
     else void this.refreshChat();
     this.emit();
   }
+  editUnconfirmed(): void {
+    if (this.chatBusy || !this.chatUnconfirmed) return;
+    this.chatPending = null; this.chatUnconfirmed = false; this.chatRequestSubmitted = false;
+    this.chatOperationError = false; this.chatError = ''; this.emit();
+  }
+
   setChatDraft(value: string): void {
-    if (this.chatBusy) return;
+    if (this.chatBusy || this.chatUnconfirmed) return;
     if (this.chatOperationError) { this.chatOperationError = false; this.chatError = ''; }
     if (value.trim().length > 0 && this.draftAnchor === null && this.parentTurnId.length === 0) this.captureAnchor();
     this.chatDraft = value.slice(0, 2000);
@@ -1909,7 +1994,7 @@ export class AccountSync {
     this.emit();
   }
   setChatScope(value: string): void {
-    if (this.chatBusy || !['near', 'until', 'all'].includes(value)) return;
+    if (this.chatBusy || this.chatUnconfirmed || !['near', 'until', 'all'].includes(value)) return;
     if (this.readingItem !== null && value !== 'all') return;
     this.chatScope = value;
     this.parentTurnId = ''; this.draftAnchor = null; this.anchorLabel = '';
@@ -1975,16 +2060,17 @@ export class AccountSync {
     this.emit();
   }
   async sendChat(): Promise<void> {
-    if (!this.getSnapshot().chatCanSend || this.contentMediaId().length === 0) return;
+    if (!this.foreground || !this.getSnapshot().chatCanSend || this.contentMediaId().length === 0) return;
     if (this.chatPending === null) {
       this.chatPending = this.parentTurnId.length > 0 ?
         { requestId: util.generateRandomUUID(), question: this.chatDraft.trim(), parentTurnId: this.parentTurnId } :
         { requestId: util.generateRandomUUID(), question: this.chatDraft.trim(), anchor: this.draftAnchor as ChatAnchor };
     }
     const pending: ChatRequest = this.chatPending;
-    this.chatRequestSubmitted = false;
+    const generation: number = this.chatGeneration + 1;
+    this.chatRequestSubmitted = this.chatUnconfirmed;
     const sent: boolean = await this.chatAction(`/api/media/${encodeURIComponent(this.contentMediaId())}/chat`, JSON.stringify(pending));
-    if (this.chatPending !== pending) return;
+    if (generation !== this.chatGeneration || this.chatPending !== pending) return;
     if (sent) { this.chatPending = null; this.chatUnconfirmed = false; this.chatDraft = ''; }
     else { this.chatUnconfirmed = this.chatRequestSubmitted; if (!this.chatRequestSubmitted) this.chatPending = null; }
     this.emit();
@@ -2041,9 +2127,10 @@ export class AccountSync {
       this.chatTurns = updated.sort((a: ChatTurn, b: ChatTurn) => a.sequence - b.sequence).slice(-20);
       return true;
     } catch (error) {
+      if (!this.chatLive(lifecycle, syncEpoch, generation, mediaId)) return false;
       if (error instanceof ApiFailure && error.status >= 400 && error.status < 500) this.chatRequestSubmitted = false;
-      if (this.chatLive(lifecycle, syncEpoch, generation, mediaId)) this.chatOperationError = true;
-      if (this.chatLive(lifecycle, syncEpoch, generation, mediaId) && !this.readingRemoved(error as Error, mediaId)) this.chatError = (error as Error).message;
+      this.chatOperationError = true;
+      if (!this.readingRemoved(error as Error, mediaId)) this.chatError = (error as Error).message;
       return false;
     } finally {
       if (generation === this.chatGeneration) {
@@ -2062,14 +2149,42 @@ export class AccountSync {
   }
   private invalidateChatRequests(): void {
     this.chatGeneration++;
-    if (this.chatBusy && this.chatPending !== null) this.chatUnconfirmed = true;
+    if (this.chatBusy && this.chatPending !== null && this.chatRequestSubmitted) this.chatUnconfirmed = true;
     this.chatBusy = false;
     this.chatRefreshing = false;
     this.lastChatRefresh = 0;
   }
+  // Drafts never leave this signed-in session. A pending POST retains its
+  // original request ID and anchor, even when the user leaves before the reply.
+  private switchChatMedia(id: string): void {
+    if (this.chatMediaId === id) return;
+    if (this.chatMediaId && this.chatDraft.length > 0) {
+      const draft: SessionDraft = {
+        text: this.chatDraft, scope: this.chatScope, anchor: this.draftAnchor, parent: this.parentTurnId,
+        label: this.anchorLabel, pending: this.chatPending,
+        unconfirmed: this.chatUnconfirmed || (this.chatBusy && this.chatRequestSubmitted && this.chatPending !== null),
+        error: this.chatOperationError ? this.chatError : ''
+      };
+      this.sessionDrafts.set(this.chatMediaId, draft);
+    }
+    this.clearChat();
+    this.chatMediaId = id;
+    const saved: SessionDraft | undefined = this.sessionDrafts.get(id);
+    if (!saved) {
+      if (this.readingItem !== null) this.chatScope = 'all';
+      return;
+    }
+    this.sessionDrafts.delete(id);
+    this.chatDraft = saved.text; this.chatScope = saved.scope; this.draftAnchor = saved.anchor;
+    this.parentTurnId = saved.parent; this.anchorLabel = saved.label; this.chatPending = saved.pending;
+    this.chatUnconfirmed = saved.unconfirmed; this.chatError = saved.error;
+    this.chatOperationError = saved.error.length > 0;
+  }
+
   private clearChat(): void {
     this.invalidateChatRequests();
     this.chatLoaded = false;
+    this.chatRequestSubmitted = false;
     this.chatError = ''; this.chatOperationError = false;
     this.chatTurns = [];
     this.chatBridgeOnline = false;
@@ -2124,8 +2239,8 @@ export class AccountSync {
       (value.status === 'no-evidence' && value.selectedSegments !== 0)) throw new Error('整期检索内容无效');
   }
 
-  async refreshLibrary(force: boolean = false): Promise<void> {
-    if (!this.profile || !this.foreground || !this.libraryOpen || (this.libraryBusy && !force) ||
+  async refreshLibrary(force: boolean = false, forSaved: boolean = false): Promise<void> {
+    if (!this.profile || !this.foreground || (!this.libraryOpen && !forSaved) || (this.libraryBusy && !force) ||
       this.libraryRefreshGeneration === this.libraryGeneration) return;
     const generation: number = this.libraryGeneration;
     const lifecycle: number = this.lifecycle;
@@ -2172,14 +2287,21 @@ export class AccountSync {
     }
   }
 
+  clearFeed(): void {
+    this.feedTitle = ''; this.feedEpisodes = [];
+    this.emit();
+  }
+
   async previewFeed(url: string): Promise<void> {
+    if (!url.trim()) return;
     const body: ImportRequest = { url: url.trim(), kind: 'auto' };
     await this.libraryAction('/api/imports/preview', JSON.stringify(body), true);
   }
   async importAudio(url: string, title: string = ''): Promise<void> {
+    if (!this.feedEpisodes.some((episode: FeedEpisode) => episode.url === url && (!title || episode.title === title))) return;
     const body: ImportRequest = { url: url.trim() };
     if (title.trim().length > 0) body.title = title.trim();
-    await this.libraryAction('/api/imports', JSON.stringify(body), false);
+    await this.libraryAction('/api/imports', JSON.stringify(body), false, url);
   }
   async retryImport(id: string): Promise<void> {
     if (!/^[a-f0-9-]{36}$/i.test(id)) return;
@@ -2211,6 +2333,8 @@ export class AccountSync {
       if (!this.syncLive(lifecycle, syncEpoch) || generation !== this.libraryGeneration) return;
       if (this.replayPoint?.mediaVersionId === mediaId || this.snapshot?.mediaVersionId === mediaId) this.replayPoint = null;
       if (mode === 'all') {
+        this.sessionDrafts.delete(mediaId);
+        if (this.chatMediaId === mediaId) this.clearChat();
         if (this.savedEditingMediaId === mediaId) { this.savedEditing = false; this.savedEditingId = ''; this.savedEditingMediaId = ''; }
         this.savedItems = this.savedItems.filter((item: SavedItem) => item.mediaVersionId !== mediaId);
         this.savedEpoch++; this.savedBusy = false;
@@ -2235,10 +2359,10 @@ export class AccountSync {
       if (this.live(lifecycle)) this.emit();
     }
   }
-  private async libraryAction(path: string, body: string, preview: boolean): Promise<void> {
+  private async libraryAction(path: string, body: string, preview: boolean, imported: string = ''): Promise<void> {
     if (!this.profile || this.libraryBusy) return;
     const lifecycle: number = this.lifecycle, syncEpoch: number = this.syncEpoch;
-    const generation: number = this.libraryGeneration;
+    const generation: number = ++this.libraryGeneration;
     this.libraryBusy = true;
     this.libraryError = '';
     if (preview) { this.feedEpisodes = []; this.feedTitle = ''; }
@@ -2247,10 +2371,11 @@ export class AccountSync {
       const reply: ApiReply = await this.authRequest(path, http.RequestMethod.POST, body, lifecycle, syncEpoch);
       if (!this.syncLive(lifecycle, syncEpoch) || generation !== this.libraryGeneration) return;
       if (preview) {
-        if (!Array.isArray(reply.episodes)) throw new Error('没有可选择的音频单集');
+        if (!Array.isArray(reply.episodes) || reply.episodes.length === 0) throw new Error('没有可选择的音频单集，请检查链接');
         this.feedEpisodes = (reply.episodes as FeedEpisode[]).slice(0, 100);
         this.feedTitle = reply.title ?? '播客单集';
       } else {
+        if (imported) this.feedEpisodes = this.feedEpisodes.filter((episode: FeedEpisode) => episode.url !== imported);
         this.hint = '导入任务已提交，可在资料列表查看进度';
         await this.refreshLibrary(true);
       }
@@ -2277,7 +2402,9 @@ export class AccountSync {
     this.validateProfile(reply);
     this.clearAccountDiagnostics();
     this.profile = reply.session;
+    this.bookUser = (reply.user as AccountUser).id;
     this.accountEmail = (reply.user as AccountUser).email;
+    this.challengeId = ''; this.challengeEmail = ''; this.challengeBaseUrl = '';
     this.token = token;
     this.baseUrl = base;
     this.controlGranted = false;
@@ -2362,9 +2489,7 @@ export class AccountSync {
     const contentId: string = this.contentMediaId();
     this.syncSavedFilter();
     if (this.chatMediaId !== contentId) {
-      this.clearChat();
-      this.chatMediaId = contentId;
-      if (this.readingItem !== null) this.chatScope = 'all';
+      this.switchChatMedia(contentId);
       void this.refreshChat();
     }
     if (previousContentId !== contentId) {
@@ -2495,6 +2620,77 @@ export class AccountSync {
     }
   }
 
+  // A reader survives playback hand-offs, but never a change of device session.
+  private clearBooks?: () => void;
+  private bookUser: string = '';
+  private bookTransfer?: http.HttpRequest;
+
+  bookIdentity(): string {
+    return this.bookSession() >= 0 && this.bookUser ? this.baseUrl + '\n' + this.bookUser : '';
+  }
+
+  cancelBookTransfer(owner: number): void {
+    if (owner !== this.bookSession() || this.bookTransfer === undefined) return;
+    const index: number = this.requests.indexOf(this.bookTransfer);
+    if (index >= 0) this.requests.splice(index, 1);
+    this.bookTransfer.destroy();
+    this.bookTransfer = undefined;
+  }
+
+  bookSession(): number {
+    return this.initialized && this.profile !== undefined && this.token.length > 0 ? this.lifecycle : -1;
+  }
+
+  onBookSessionEnd(clear: () => void): void {
+    this.clearBooks = clear;
+  }
+
+  async bookRequest(owner: number, suffix: string, body?: string | ArrayBuffer,
+    type: string = 'application/json'): Promise<http.HttpResponse> {
+    if (owner < 0 || owner !== this.bookSession()) throw new Error('请重新登录');
+    // Confirmation only returns a book summary. Only preview and GET /{id}
+    // can contain the full chapter tree, including repeated ancestor titles.
+    const directory: boolean = (body instanceof ArrayBuffer && suffix === '/preview') ||
+      (body === undefined && /^\/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(suffix));
+    const request: http.HttpRequest = http.createHttp();
+    this.requests.push(request);
+    if ((suffix.length > 0 && body === undefined) || body instanceof ArrayBuffer) this.bookTransfer = request;
+    const headers: Record<string, string> = {
+      'Accept': 'application/json', 'Content-Type': type, 'Cache-Control': 'no-store',
+      'Authorization': `Bearer ${this.token}`
+    };
+    const options: http.HttpRequestOptions = {
+      method: body === undefined ? http.RequestMethod.GET : http.RequestMethod.POST,
+      header: headers, expectDataType: http.HttpDataType.STRING,
+      connectTimeout: 8000, readTimeout: body instanceof ArrayBuffer ? 60000 : 15000,
+      usingCache: false, usingProxy: false, maxLimit: directory ? BOOK_DIRECTORY_BYTES : 8 * 1024 * 1024, maxRedirects: 0
+    };
+    if (body !== undefined) options.extraData = body;
+    try {
+      const response: http.HttpResponse = await request.request(`${this.baseUrl}/api/books${suffix}`, options);
+      if (owner !== this.bookSession()) throw new Error('请重新登录');
+      if (response.responseCode === 401) await this.expire('登录已过期，请重新登录');
+      // Also bound the decoded UTF-8 response if a transport counts compressed
+      // bytes. A UTF-16 code unit costs at most three bytes in UTF-8.
+      if (directory && typeof response.result === 'string') {
+        const raw: string = response.result;
+        if (raw.length > BOOK_DIRECTORY_BYTES || (raw.length * 3 > BOOK_DIRECTORY_BYTES &&
+          new util.TextEncoder().encodeInto(raw).byteLength > BOOK_DIRECTORY_BYTES)) throw directoryTooLarge();
+      }
+      return response;
+    } catch (error) {
+      if (error instanceof BookError) throw error;
+      const code: number = (error as BusinessError).code;
+      if (directory && code === 2300063) throw directoryTooLarge();
+      if (directory && code === 2300023) throw new BookError('目录接收失败，请检查网络并确认目录未超过 16 MiB。');
+      throw new Error('书籍请求未完成，请检查网络后重试。');
+    } finally {
+      if (this.bookTransfer === request) this.bookTransfer = undefined;
+      const index: number = this.requests.indexOf(request);
+      if (index >= 0) { this.requests.splice(index, 1); request.destroy(); }
+    }
+  }
+
   private async authRequest(path: string, method: http.RequestMethod, body: string, lifecycle: number,
     syncEpoch: number): Promise<ApiReply> {
     const reply: ApiReply = await this.request(this.baseUrl, path, method, body, this.token, true).catch(async (error: Error) => {
@@ -2544,16 +2740,17 @@ export class AccountSync {
     const lifecycle: number = ++this.lifecycle;
     this.clearAccount();
     this.hint = message;
-    this.emit();
-    const clear: Promise<void> = this.vault.clear().catch((_error: Error) => {
-      if (this.live(lifecycle)) this.error = '登录已失效，但安全存储清理失败';
-    });
+    const clear: Promise<void> = this.clearStoredSession(lifecycle);
     await this.player.pause();
     await clear;
     if (this.live(lifecycle)) this.emit();
   }
 
   private clearAccount(): void {
+    this.bookUser = '';
+    this.bookTransfer = undefined;
+    this.clearBooks?.();
+    this.clearBooks = undefined;
     this.invalidateCaptcha();
     this.clearAccountDiagnostics();
     this.clearMoment();
@@ -2565,6 +2762,7 @@ export class AccountSync {
     this.libraryUsage = null;
     this.chatOpen = false;
     this.clearChat();
+    this.sessionDrafts.clear();
     this.transcriptOpen = false;
     this.clearTranscript();
     this.libraryGeneration++;
@@ -2584,7 +2782,7 @@ export class AccountSync {
     this.accountEmail = '';
     this.busy = false;
     this.restoring = false;
-    this.challengeId = '';
+    this.challengeId = ''; this.challengeEmail = ''; this.challengeBaseUrl = ''; this.retryAt = 0;
     this.controlGranted = false;
     this.controlEpoch++;
     this.aligning = false;
@@ -2601,7 +2799,10 @@ export class AccountSync {
     this.syncRequests = [];
     for (const request of requests) request.destroy();
     // Removing account control must also remove the private source from the local player.
-    if (this.initialized) void this.player.loadFixture().catch((_error: Error) => {});
+    if (this.initialized) {
+      if (DEBUG) void this.player.loadFixture().catch((_error: Error) => {});
+      else this.player.clearSource();
+    }
   }
 
   private cancelSyncRequests(): void {
@@ -2673,6 +2874,9 @@ export class AccountSync {
   }
   private validateBase(value: string): string {
     const base: string = value.trim().replace(/\/+$/, '');
+    if (!DEBUG && base !== 'https://fish.sdspeed.com.cn') {
+      throw new Error('原登录服务与当前版本不匹配，请重新登录。');
+    }
     if (!/^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(base) &&
       !/^http:\/\/(127\.0\.0\.1|localhost)(:[0-9]{1,5})?$/.test(base)) {
       throw new Error('请使用 HTTPS 服务地址；本机测试可用 http://127.0.0.1:3000');

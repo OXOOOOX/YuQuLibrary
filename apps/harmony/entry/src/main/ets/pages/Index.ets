@@ -1,4 +1,7 @@
+import { ActionIcon, ActionConfirm, PrivacyLink } from '../components/ActionIcon';
 import { KeyboardAvoidMode } from '@kit.ArkUI';
+import { BookPanel } from '../components/BookPanel';
+import { BookLibrary } from '../services/BookLibrary';
 import { PrimaryTabs } from '../components/PrimaryTabs';
 import { TranscriptSentences } from '../components/TranscriptSentences';
 import { SearchResult, SearchHighlight, SavedItem } from '../services/KnowledgeTypes';
@@ -14,6 +17,18 @@ const PLAYER_BACK_SWIPE_DISTANCE: number = 64; // vp
 @Entry
 @Component
 struct Index {
+  @State private menuMedia: string = '';
+  private confirmation?: CustomDialogController;
+
+  private confirmAction(heading: string, detail: string, name: string, glyph: string, action: () => void): void {
+    this.confirmation?.close();
+    this.confirmation = new CustomDialogController({
+      builder: ActionConfirm({ heading: heading, detail: detail, confirmName: name, glyph: glyph, applyAction: action }),
+      customStyle: true, autoCancel: true
+    });
+    this.confirmation.open();
+  }
+
   @State private viewState: PlaybackViewState = PlaybackService.getInstance().getSnapshot();
   @State private seekValue: number = 0;
   @State private probeState: ProbeViewState = ConnectionProbe.getInstance().getSnapshot();
@@ -25,6 +40,8 @@ struct Index {
   @State private showDiagnostics: boolean = false;
   @State private showLibrary: boolean = false;
   @State private importUrl: string = '';
+  @State private locatingSaved: string = '';
+  @State private bookReading: boolean = false;
   @State private section: string = 'listen';
   @State private searchText: string = '';
   @State private editingSaved: string = '';
@@ -225,7 +242,20 @@ struct Index {
     if (!this.account.transcriptOpen) account.setTranscriptOpen(true);
     account.locateCurrentChapter();
   }
+  private searchSentences(): void {
+    if (!this.sentenceSearchOpen || this.account.searchBusy || !this.searchText.trim()) return;
+    this.contextFocusId = ''; this.restoreSearchScroll = false;
+    this.getUIContext().getFocusController().clearFocus();
+    void AccountSync.getInstance().searchTranscript(this.searchText);
+  }
+
+  private closeSearch(): void {
+    this.sentenceSearchOpen = false; this.contextFocusId = ''; this.restoreSearchScroll = false;
+    AccountSync.getInstance().clearSearch();
+  }
+
   private searchChapters(value: string): void {
+    if (this.account.chaptersBusy || (!value.trim() && !this.account.chaptersQuery)) return;
     this.getUIContext().getFocusController().clearFocus();
     this.chapterInput = value.trim(); this.chapterFocusId = ''; this.restoreChapterScroll = false;
     this.focusChapterList = false;
@@ -402,11 +432,20 @@ struct Index {
       if ((state.readingMediaVersionId || state.mediaVersionId) !==
         (this.account.readingMediaVersionId || this.account.mediaVersionId) || !state.loggedIn) {
         this.expandedChatTurn = ''; this.searchText = ''; this.contextFocusId = ''; this.restoreSearchScroll = false; this.restoreChapterScroll = false;
-        this.citationSheetOpen = false;
+        this.citationSheetOpen = false; this.chatOptionsOpen = false; this.draggingSelection = false;
       }
       if (!state.loggedIn || (this.editingSaved.length > 0 && !state.savedEditing)) { this.editingSaved = ''; this.noteDraft = ''; this.editingSavedTitle = ''; }
-      if (!this.account.loggedIn && state.loggedIn) this.accountOpen = false;
+      if (state.loggedIn !== this.account.loggedIn || (!state.challengeReady && this.account.challengeReady)) this.code = '';
+      if (!this.account.loggedIn && state.loggedIn) {
+        this.accountOpen = false; this.email = ''; this.captchaAnswer = '';
+      }
+      if (state.logoutCleanup === 'failed' && this.account.logoutCleanup !== 'failed') this.accountOpen = true;
       if (!state.loggedIn && this.account.loggedIn) {
+        this.confirmation?.close();
+        this.menuMedia = '';
+        this.email = ''; this.captchaAnswer = ''; this.importUrl = ''; this.locatingSaved = '';
+        this.dragging = false; this.draggingSelection = false; this.showPlayerOptions = false;
+        this.bookReading = false;
         this.section = 'listen'; this.showLibrary = false; this.importOpen = false;
         this.chatOptionsOpen = false; this.inputFocused = false;
       }
@@ -427,6 +466,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.confirmation?.close();
     this.chapterFocusId = '';
     if (this.chapterFocusTimer > 0) clearTimeout(this.chapterFocusTimer);
     this.pauseTranscriptFollow();
@@ -495,22 +535,16 @@ struct Index {
   }
 
   private confirmRemoval(item: LibraryItem, mode: string): void {
-    this.getUIContext().showAlertDialog({
-      title: mode === 'audio' ? '清理音频？' : '删除整期资料？',
-      message: mode === 'audio' ? `“${item.title}”的音频将被清理，文稿、章节、聊天记录和收藏保留。清理后无法播放。` :
+    this.confirmAction(mode === 'audio' ? '清理云端音频？' : '删除云端整期资料？',
+      mode === 'audio' ? `“${item.title}”的音频将被清理，文稿、章节、聊天记录和收藏保留。清理后无法播放。` :
         `“${item.title}”的音频、文稿、章节、聊天记录及收藏备注都将删除，无法撤销。`,
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: mode === 'audio' ? '确认清理音频' : '确认删除整期',
-        action: () => { void AccountSync.getInstance().removeLibrary(item.mediaVersionId, mode); } }
-    });
+      mode === 'audio' ? '确认清理音频' : '确认删除整期', mode === 'audio' ? 'muted' : 'delete', () => { void AccountSync.getInstance().removeLibrary(item.mediaVersionId, mode); });
   }
 
   private confirmImportRemoval(job: ImportJob): void {
-    this.getUIContext().showAlertDialog({
-      title: '移除导入任务？', message: `将移除“${job.title}”的导入任务。`,
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '确认移除', action: () => { void AccountSync.getInstance().removeImport(job.id); } }
-    });
+    this.confirmAction('移除导入任务？',
+      `将移除“${job.title}”的导入任务。`,
+      '确认移除', 'delete', () => { void AccountSync.getInstance().removeImport(job.id); });
   }
 
   private importStatus(status: string): string {
@@ -521,13 +555,13 @@ struct Index {
   }
 
   private transcriptStatus(): string {
-    if (!this.account.transcriptLoaded) return '正在读取文稿…';
+    if (!this.account.transcriptLoaded) return this.account.transcriptError ? '文稿未载入' : '正在读取文稿…';
     const status: string = this.account.transcriptJob?.status ?? '';
     if (status === 'queued') return '等待转写';
     if (status === 'processing') return '正在转写';
     if (status === 'ready') return '整期文稿已完成';
     if (status === 'failed') return '转写暂未完成';
-    return '验证音频不提供文稿';
+    return '本期暂无文稿';
   }
 
   private chatStatus(status: string): string {
@@ -564,8 +598,12 @@ struct Index {
 
   private sectionTitle(): string {
     if (!this.account.loggedIn) return '鱼趣知识库';
-    if (this.section === 'library' || this.section === 'saved') return '资料库';
+    if (this.section === 'library' || this.section === 'saved' || this.section === 'books') return '资料库';
     return this.section === 'chat' ? '文稿对话' : '收听';
+  }
+
+  onPageHide(): void {
+    if (this.section === 'books') BookLibrary.instance().flush();
   }
 
   onBackPress(): boolean {
@@ -573,12 +611,27 @@ struct Index {
     if (this.chatOptionsOpen) { this.chatOptionsOpen = false; return true; }
     if (this.accountOpen) { this.accountOpen = false; return true; }
     if (this.importOpen) { this.importOpen = false; return true; }
+    if (this.menuMedia) { this.menuMedia = ''; return true; }
     if (this.section === 'chat') { this.showTranscript(); return true; }
     if (this.section === 'listen' && this.account.selectedSegmentIds.length > 0) {
       AccountSync.getInstance().clearSelection(); return true;
     }
     if (this.account.chapterContext !== null && this.section === 'listen') { this.returnToChapters(); return true; }
     if (this.account.searchView === 'context' && this.section === 'listen') { this.returnToSearch(); return true; }
+    if (this.section === 'listen') {
+      if (this.sentenceSearchOpen || this.account.searchView) { this.closeSearch(); return true; }
+      if (this.account.chaptersOpen) { this.toggleTranscriptTool('chapters'); return true; }
+      if (this.account.summariesOpen) {
+        if (this.account.summaryTopicIndex >= 0) this.openSummaryTopic(this.account.summaryTopicIndex);
+        else this.toggleTranscriptTool('summaries');
+        return true;
+      }
+      if (this.showPlayerOptions) { this.showPlayerOptions = false; return true; }
+    }
+    if (this.section === 'books') {
+      if (!BookLibrary.instance().back()) this.switchSection('library');
+      return true;
+    }
     if (this.section === 'saved') { this.switchSection('library'); return true; }
     if (this.account.loggedIn && this.section === 'listen') { this.switchSection('library'); return true; }
     return false;
@@ -613,7 +666,13 @@ struct Index {
   }
 
   private switchSection(section: string): void {
-    if (this.section !== 'chat' && section !== 'chat' && this.section !== section && this.pageVisible) {
+    if (section !== 'listen') {
+      this.sentenceSearchOpen = false; this.showPlayerOptions = false;
+      this.dragging = false; this.draggingSelection = false;
+      this.contextFocusId = ''; this.restoreSearchScroll = false; this.restoreChapterScroll = false;
+    }
+    if (section !== 'saved') this.locatingSaved = '';
+    if (this.section !== 'chat' && this.section !== 'books' && section !== 'chat' && this.section !== section && this.pageVisible) {
       this.readerScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
     }
     if (section === 'chat') this.chatScrollTarget = 'latest';
@@ -621,13 +680,53 @@ struct Index {
       this.inputFocused = false; this.chatOptionsOpen = false; this.citationSheetOpen = false;
     }
     this.importOpen = false;
+    if (section !== 'books') this.bookReading = false;
+    this.menuMedia = '';
     this.section = section; this.showLibrary = section === 'library';
     AccountSync.getInstance().setLibraryOpen(this.showLibrary);
     AccountSync.getInstance().setSavedOpen(section === 'saved', this.account.savedThisEpisode);
     if (section !== 'chat') AccountSync.getInstance().setChatOpen(false);
-    AccountSync.getInstance().setTranscriptOpen(section === 'listen');
+    if (section !== 'listen' || !this.account.transcriptOpen) AccountSync.getInstance().setTranscriptOpen(section === 'listen');
     if (section === 'chat' && !this.account.chatOpen) AccountSync.getInstance().setChatOpen(true);
   }
+  private openEpisode(id: string): void {
+    if (this.section !== 'library' || !this.account.libraryItems.some((item: LibraryItem) => item.mediaVersionId === id)) return;
+    AccountSync.getInstance().selectReading(id);
+    this.showTranscript();
+  }
+
+  private async openSaved(item: SavedItem): Promise<void> {
+    if (this.section !== 'saved' || this.locatingSaved || this.account.savedBusy) return;
+    this.locatingSaved = item.id;
+    await AccountSync.getInstance().readSaved(item);
+    if (this.section !== 'saved' || this.locatingSaved !== item.id) return;
+    this.locatingSaved = '';
+    if (!this.account.savedError && this.account.readingMediaVersionId === item.mediaVersionId) this.showTranscript();
+  }
+
+  private editImportUrl(value: string): void {
+    if (this.importUrl !== value && this.account.feedEpisodes.length > 0) AccountSync.getInstance().clearFeed();
+    this.importUrl = value;
+  }
+
+  private loginTargetChanged(): void {
+    this.code = ''; this.captchaAnswer = '';
+    AccountSync.getInstance().loginTargetChanged();
+  }
+
+  private requestLoginCode(): void {
+    if (this.account.busy || this.account.retrySeconds > 0 || !this.email.trim()) return;
+    if (this.account.captchaReady) {
+      if (this.captchaAnswer) void AccountSync.getInstance().requestCode(this.serverUrl, this.email, this.captchaAnswer);
+    } else void AccountSync.getInstance().requestCaptcha(this.serverUrl, this.email);
+  }
+
+  private verifyLogin(): void {
+    if (!this.account.busy && this.account.challengeReady && this.code.length === 6) {
+      void AccountSync.getInstance().verifyCode(this.serverUrl, this.email, this.code);
+    }
+  }
+
   private showChat(): void {
     this.switchSection('chat');
   }
@@ -681,21 +780,27 @@ struct Index {
     if (saved && this.editingSaved === id) this.cancelNote();
   }
   private confirmSavedRemoval(item: SavedItem): void {
-    this.getUIContext().showAlertDialog({ title: '删除这条收藏？', message: '收藏及备注会删除，原文稿和对话保留。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '删除收藏', action: () => { void AccountSync.getInstance().deleteSaved(item.id); } } });
+    this.confirmAction('删除云端收藏？',
+      `《${item.mediaTitle}》的这条收藏及备注会删除，原文稿和对话保留。`,
+      '删除收藏', 'delete', () => { void AccountSync.getInstance().deleteSaved(item.id); });
   }
 
   build() {
     Column() {
-      Row({ space: 10 }) {
-        Text(this.sectionTitle()).fontSize(24).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.yuqu_ink')).layoutWeight(1)
-        Button(this.account.loggedIn ? '账户' : '邮箱登录').quietAction().id('account-open')
-          .onClick(() => { this.accountOpen = true; })
-          .bindSheet($$this.accountOpen, this.accountSheet(), { height: SheetSize.LARGE,
-            dragBar: true, backgroundColor: $r('app.color.yuqu_page') })
-      }.padding({ left: 18, right: 18, top: 8, bottom: 8 }).width('100%')
+      if (!this.bookReading) {
+        Row({ space: 10 }) {
+          Image($r('app.media.app_icon')).width(28).height(28).objectFit(ImageFit.Contain).accessibilityLevel('no')
+          Text(this.sectionTitle()).fontSize(24).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.yuqu_ink')).layoutWeight(1)
+          ActionIcon({ glyph: 'account', label: this.account.loggedIn ? '账户' : '邮箱登录',
+            primary: !this.account.loggedIn,
+            controlId: 'account-open',
+            onInvoke: () => { this.accountOpen = true; } })
+            .bindSheet($$this.accountOpen, this.accountSheet(), { height: SheetSize.LARGE,
+              dragBar: true, showClose: true, title: { title: this.account.loggedIn ? '账户' : '邮箱登录' },
+              backgroundColor: $r('app.color.yuqu_page') })
+        }.padding({ left: 16, right: 16, top: 8, bottom: 4 }).width('100%')
+      }
       if (this.account.loggedIn && this.account.error.length > 0 && !this.accountOpen) {
         Text(this.account.error).fontSize(13).fontColor($r('app.color.yuqu_danger')).width('100%')
           .padding({ left: 18, right: 18, bottom: 4 })
@@ -704,7 +809,8 @@ struct Index {
         this.account.readingMediaVersionId.length === 0 && this.account.mediaVersionId.length === 0) {
         Column({ space: 12 }) {
           Text('先在资料库选择一期节目，再围绕文稿提问。').fontSize(15).fontColor($r('app.color.yuqu_muted'))
-          Button('打开资料库').quietAction().onClick(() => { this.switchSection('library'); })
+          ActionIcon({ glyph: 'library', label: '打开资料库',
+            onInvoke: () => { this.switchSection('library'); } })
         }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
       } else if (this.account.loggedIn && this.section === 'chat') {
         this.miniPlayer()
@@ -722,17 +828,32 @@ struct Index {
             detents: [SheetSize.MEDIUM, SheetSize.LARGE], dragBar: true,
             showClose: true, title: { title: '引用原文' }, backgroundColor: $r('app.color.yuqu_surface') })
         this.chatComposer()
+      } else if (this.account.loggedIn && this.section === 'books') {
+        if (!this.bookReading) this.libraryTabs()
+        BookPanel({ onReadingChange: (active: boolean) => { this.bookReading = this.section === 'books' && active; },
+          onNavigate: (next: string) => { this.switchSection(next); } })
+          .layoutWeight(1).width('100%')
       } else {
         if (this.account.loggedIn && (this.section === 'library' || this.section === 'saved')) {
           this.libraryTabs()
         }
         if (this.account.loggedIn && this.section === 'listen' && this.account.chapterContext !== null) {
-          Button('返回章节目录').quietAction().id('chapters-return').width('94%')
-            .onClick(() => { this.returnToChapters(); })
+          ActionIcon({ glyph: 'contents', label: '返回章节目录', wide: true,
+            controlId: 'chapters-return',
+            onInvoke: () => { this.returnToChapters(); } })
         }
         Scroll(this.readerScroller) {
           Column({ space: 14 }) {
-            if (this.section === 'listen' || !this.account.loggedIn) {
+            if (!DEBUG && !this.account.loggedIn) {
+              Image($r('app.media.yuqu_tide')).width('100%').aspectRatio(360 / 156)
+                .objectFit(ImageFit.Contain).constraintSize({ maxHeight: 196 }).accessibilityLevel('no')
+              Text(this.account.restoring ? '正在检查登录状态…' : this.account.logoutCleanup ?
+                '本机退出尚未完成' : '登录后即可收听节目、阅读书籍并同步进度。')
+                .fontSize(16).fontColor($r('app.color.yuqu_ink')).width('100%')
+              if (this.account.error && !this.accountOpen) {
+                Text(this.account.error).fontSize(14).fontColor($r('app.color.yuqu_danger')).width('100%')
+              }
+            } else if (this.section === 'listen' || !this.account.loggedIn) {
               this.fullPlayer()
               if (this.account.loggedIn) {
                 this.readingActions()
@@ -743,7 +864,7 @@ struct Index {
             } else if (this.section === 'saved') {
               this.savedList()
             }
-            if (this.viewState.error.length > 0) {
+            if ((DEBUG || this.account.loggedIn) && this.viewState.error.length > 0) {
               Text(this.viewState.error).fontSize(14).fontColor($r('app.color.yuqu_danger'))
             }
           }.padding({ left: 16, right: 16, top: 6, bottom: 20 }).width('100%')
@@ -768,8 +889,8 @@ struct Index {
             this.account.transcriptJob !== null) this.transcriptToolbar()
         }
       }
-      if (this.account.loggedIn) {
-        PrimaryTabs({ section: this.section === 'saved' ? 'library' : this.section,
+      if (this.account.loggedIn && !this.bookReading) {
+        PrimaryTabs({ section: this.section === 'saved' || this.section === 'books' ? 'library' : this.section,
           onSelect: (next: string) => { this.switchSection(next); } })
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.yuqu_page'))
@@ -783,69 +904,90 @@ struct Index {
   private accountSheet() {
     Scroll() {
       Column({ space: 14 }) {
-        Text('账户').fontSize(22).fontWeight(FontWeight.Bold)
         Column({ space: 10 }) {
           if (this.account.restoring) {
             Text('正在恢复登录…').id('account-restoring').fontSize(14)
+          } else if (this.account.logoutCleanup) {
+            if (this.account.logoutCleanup === 'failed') {
+              ActionIcon({ glyph: 'retry', label: '重试清除本机登录凭据',
+                controlId: 'account-cleanup-retry',
+                onInvoke: () => { void AccountSync.getInstance().retryLogoutCleanup(); } })
+            } else {
+              Text('正在清除本机登录凭据…').fontSize(14)
+            }
           } else if (this.account.loggedIn) {
             Text(this.account.email).id('account-email-current').fontSize(16)
             Text(this.account.syncStatus).id('account-sync-status').fontSize(14)
               .fontColor(this.account.stale ? $r('app.color.yuqu_danger') : $r('app.color.yuqu_ink'))
             if (!this.account.owner) {
-              Button('在此设备播放').quietAction().id('account-takeover').width('100%')
-                .enabled(!this.account.busy && this.account.audioAvailable && this.account.mediaVersionId.length > 0)
-                .onClick(() => { void AccountSync.getInstance().takeover(); })
+              ActionIcon({ glyph: 'device', label: '在此设备播放',
+                available: !this.account.busy && this.account.audioAvailable && this.account.mediaVersionId.length > 0,
+                wide: true,
+                controlId: 'account-takeover',
+                onInvoke: () => { void AccountSync.getInstance().takeover(); } })
             }
-            Button('退出登录').quietAction().id('account-logout')
-              .onClick(() => { this.code = ''; void AccountSync.getInstance().logout(); })
+            ActionIcon({ glyph: 'logout', label: '退出登录',
+              controlId: 'account-logout',
+              onInvoke: () => { this.code = ''; void AccountSync.getInstance().logout(); } })
           } else {
-            Text('邮箱登录').fontSize(17).fontWeight(FontWeight.Medium)
             if (DEBUG) {
               TextInput({ text: this.serverUrl, placeholder: '服务地址' }).id('account-server-url')
                 .enabled(!this.account.busy)
-                .onChange((value: string) => { this.serverUrl = value; this.captchaAnswer = ''; AccountSync.getInstance().invalidateCaptcha(); })
+                .onChange((value: string) => { this.serverUrl = value; this.loginTargetChanged(); })
             }
             TextInput({ text: this.email, placeholder: '你的邮箱' }).id('account-email')
+              .backgroundColor($r('app.color.yuqu_surface')).fontColor($r('app.color.yuqu_ink'))
+              .placeholderColor($r('app.color.yuqu_muted')).borderRadius(10)
               .type(InputType.Email).enabled(!this.account.busy)
-              .onChange((value: string) => { this.email = value; this.captchaAnswer = ''; AccountSync.getInstance().invalidateCaptcha(); })
+              .onChange((value: string) => { this.email = value; this.loginTargetChanged(); })
+              .onSubmit(() => { this.requestLoginCode(); })
             if (this.account.captchaReady) {
               Text(`简易验证：${this.account.captchaPrompt}`).id('account-captcha-prompt').fontSize(15)
               TextInput({ text: this.captchaAnswer, placeholder: '输入计算结果' }).id('account-captcha-answer')
+                .backgroundColor($r('app.color.yuqu_surface')).fontColor($r('app.color.yuqu_ink'))
+                .placeholderColor($r('app.color.yuqu_muted')).borderRadius(10)
                 .type(InputType.Number).maxLength(2).enabled(!this.account.busy)
                 .onChange((value: string) => { this.captchaAnswer = value.replace(/\D/g, ''); })
-              Button('换一题').quietAction().id('account-refresh-captcha').enabled(!this.account.busy)
-                .onClick(() => { void AccountSync.getInstance().requestCaptcha(this.serverUrl, this.email); })
+                .onSubmit(() => { this.requestLoginCode(); })
+              ActionIcon({ glyph: 'refresh', label: '换一题', available: !this.account.busy,
+                controlId: 'account-refresh-captcha',
+                onInvoke: () => { void AccountSync.getInstance().requestCaptcha(this.serverUrl, this.email); } })
             }
-            Button(this.account.retrySeconds > 0 ? `${this.account.retrySeconds} 秒后可重发` : this.account.captchaReady ? '验证并发送' : '获取邮箱验证码').quietAction()
-              .id('account-request-code').enabled(!this.account.busy && this.account.retrySeconds === 0 &&
-                this.email.trim().length > 0 && (!this.account.captchaReady || this.captchaAnswer.length > 0))
-              .onClick(() => {
-                if (this.account.captchaReady) void AccountSync.getInstance().requestCode(this.serverUrl, this.email, this.captchaAnswer);
-                else void AccountSync.getInstance().requestCaptcha(this.serverUrl, this.email);
-              })
+            if (this.account.retrySeconds > 0) Text(String(this.account.retrySeconds) + ' 秒后可重发').fontSize(13).fontColor($r('app.color.yuqu_muted'))
+            ActionIcon({ glyph: 'mail', label: this.account.retrySeconds > 0 ? `${this.account.retrySeconds} 秒后可重发` : this.account.captchaReady ? '验证并发送' : '获取邮箱验证码',
+              primary: !this.account.challengeReady,
+              available: !this.account.busy && this.account.retrySeconds === 0 &&
+                this.email.trim().length > 0 && (!this.account.captchaReady || this.captchaAnswer.length > 0),
+              wide: true,
+              controlId: 'account-request-code',
+              onInvoke: () => { this.requestLoginCode(); } })
             TextInput({ text: this.code, placeholder: '6 位验证码' }).id('account-code')
-              .type(InputType.Number).maxLength(6).enabled(!this.account.busy)
-              .onChange((value: string) => { this.code = value; })
-            Button(this.account.busy ? '处理中…' : '登录').quietAction().id('account-verify-code').width('100%')
-              .enabled(!this.account.busy && this.account.challengeReady)
-              .onClick(() => { void AccountSync.getInstance().verifyCode(this.serverUrl, this.email, this.code); })
-            Text('未登录时可试听本地样本；登录后两端使用同一邮箱同步进度。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
+              .backgroundColor($r('app.color.yuqu_surface')).fontColor($r('app.color.yuqu_ink'))
+              .placeholderColor($r('app.color.yuqu_muted')).borderRadius(10)
+              .type(InputType.Number).maxLength(6).enabled(!this.account.busy && this.account.challengeReady)
+              .onChange((value: string) => { this.code = value.replace(/\D/g, ''); })
+              .onSubmit(() => { this.verifyLogin(); })
+            ActionIcon({ glyph: 'login', label: this.account.busy ? '处理中…' : '登录',
+              primary: this.account.challengeReady, pending: this.account.busy,
+              available: !this.account.busy && this.account.challengeReady && this.code.length === 6, wide: true,
+              controlId: 'account-verify-code',
+              onInvoke: () => { this.verifyLogin(); } })
+            Text('使用同一邮箱登录，可跨设备同步进度。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
             Text('邮箱用于登录。导入资料、文稿、播放进度和对话将保存到云端。你提问时，开发者部署的大模型服务会调用外部模型处理你的问题和相关文稿，生成回答。')
               .fontSize(12).fontColor($r('app.color.yuqu_muted'))
           }
-          Hyperlink('https://fish.sdspeed.com.cn/privacy', '隐私说明与数据管理')
-            .id('privacy-link').color($r('app.color.yuqu_ink'))
+          PrivacyLink()
           if (this.account.hint.length > 0) {
             Text(this.account.hint).id('account-hint').fontSize(13).fontColor($r('app.color.yuqu_muted'))
           }
           if (this.account.error.length > 0) {
             Text(this.account.error).id('account-error').fontSize(13).fontColor($r('app.color.yuqu_danger'))
           }
-        }.padding(16).width('100%').alignItems(HorizontalAlign.Start)
-          .backgroundColor($r('app.color.yuqu_surface')).borderRadius(16)
+        }.width('100%').alignItems(HorizontalAlign.Start)
         if (DEBUG) {
-          Button(this.showDiagnostics ? '收起连接诊断' : '连接诊断').quietAction().id('diagnostics-toggle')
-            .onClick(() => { this.showDiagnostics = !this.showDiagnostics; })
+          ActionIcon({ glyph: 'pulse', label: this.showDiagnostics ? '收起连接诊断' : '连接诊断', active: this.showDiagnostics,
+            controlId: 'diagnostics-toggle',
+            onInvoke: () => { this.showDiagnostics = !this.showDiagnostics; } })
           if (this.showDiagnostics) {
             Column({ space: 8 }) {
               Text(`播放器：${this.viewState.playerState}${this.viewState.busy ? ' · 处理中' : ''}`).fontSize(14)
@@ -853,8 +995,8 @@ struct Index {
               Text(`应用：${this.viewState.foreground ? '前台' : '后台'} · 当前倍率 ${this.viewState.rate}×`).fontSize(14)
               Text('模拟器只能验证部分行为，锁屏与耳机体验仍需真机复核。').fontSize(13).fontColor($r('app.color.yuqu_muted'))
               if (!this.account.loggedIn) {
-                Button('重新加载样本').quietAction().enabled(!this.viewState.busy)
-                  .onClick(() => { void PlaybackService.getInstance().reload(); })
+                ActionIcon({ glyph: 'refresh', label: '重新加载样本', available: !this.viewState.busy,
+                  onInvoke: () => { void PlaybackService.getInstance().reload(); } })
               }
             }.padding(16).width('100%').alignItems(HorizontalAlign.Start)
               .backgroundColor($r('app.color.yuqu_subtle')).borderRadius(16)
@@ -864,17 +1006,18 @@ struct Index {
                 .id('account-sync-numbers').fontSize(12)
               TextInput({ text: this.serverUrl, placeholder: '服务地址' })
                 .id('probe-server-url').enabled(!this.probeState.requested && !this.account.loggedIn)
-                .onChange((value: string) => { this.serverUrl = value; })
+                .onChange((value: string) => { this.serverUrl = value; this.loginTargetChanged(); })
               Row({ space: 8 }) {
-                Button(this.probeState.requested ? '断开连接' : '连接事件').quietAction().layoutWeight(1)
-                  .id('probe-connect')
-                  .onClick(() => {
+                ActionIcon({ glyph: this.probeState.requested ? 'close' : 'connect', label: this.probeState.requested ? '断开连接' : '连接事件',
+                  active: this.probeState.requested, wide: true,
+                  controlId: 'probe-connect',
+                  onInvoke: () => {
                     if (this.probeState.requested) ConnectionProbe.getInstance().disconnect();
                     else ConnectionProbe.getInstance().connect(this.serverUrl);
-                  })
-                Button('模拟重连').quietAction().layoutWeight(1).id('probe-reconnect')
-                  .enabled(this.probeState.requested)
-                  .onClick(() => { ConnectionProbe.getInstance().reconnect(); })
+                  } }).layoutWeight(1)
+                ActionIcon({ glyph: 'retry', label: '模拟重连', available: this.probeState.requested, wide: true,
+                  controlId: 'probe-reconnect',
+                  onInvoke: () => { ConnectionProbe.getInstance().reconnect(); } }).layoutWeight(1)
               }.width('100%')
               Text(`事件连接：${this.probeState.status}`).id('probe-status').fontSize(14)
               Text(`已收 ${this.probeState.received} · 最新 ${this.probeState.lastSequence}`)
@@ -906,10 +1049,19 @@ struct Index {
   @Builder
   private fullPlayer() {
     Column({ space: 12 }) {
-      Text(this.account.title).id('current-media-title').fontSize(22).fontWeight(FontWeight.Bold).width('100%')
-      Text(`${this.formatTime(this.account.positionMs)} / ${this.formatTime(this.account.durationMs)}`)
-        .id('playback-position')
-        .fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.yuqu_ink'))
+      if (!this.account.transcriptOpen && !this.showPlayerOptions) {
+        Image($r('app.media.yuqu_tide')).width('100%').aspectRatio(360 / 156).objectFit(ImageFit.Contain)
+          .constraintSize({ maxHeight: 196 }).accessibilityLevel('no').margin({ bottom: 8 })
+      }
+      Text(this.account.title).id('current-media-title').fontSize(this.account.transcriptOpen ? 20 : 23)
+        .fontWeight(FontWeight.Bold).fontColor($r('app.color.yuqu_ink')).width('100%')
+      Row({ space: 8 }) {
+        Text(`${this.formatTime(this.account.positionMs)} / ${this.formatTime(this.account.durationMs)}`)
+          .id('playback-position').fontSize(14).fontColor($r('app.color.yuqu_muted')).layoutWeight(1)
+        if (this.account.loggedIn && !this.account.owner) {
+          Text('跟随进度 · 本机静音').fontSize(13).fontColor($r('app.color.yuqu_muted'))
+        }
+      }.width('100%')
       Slider({ value: this.seekValue, min: 0, max: Math.max(1, this.account.durationMs), step: 1000 })
         .selectedColor($r('app.color.yuqu_accent_ink')).id('playback-seek').enabled(this.canControl())
         .onChange((value: number, mode: SliderChangeMode) => {
@@ -922,58 +1074,70 @@ struct Index {
           }
         })
       Row({ space: 6 }) {
-        Button({ type: ButtonType.Normal }) {
-          SymbolGlyph($r('sys.symbol.gobackward_15')).fontSize(28).fontColor([$r('app.color.yuqu_ink')])
-        }.quietAction().playerAction(1).accessibilityText('后退15秒')
-          .id('playback-back').enabled(this.canControl())
-          .onClick(() => { void AccountSync.getInstance().seek(this.viewState.positionMs - 15000); })
-        Button(this.playbackActionLabel()).quietAction().playerAction(1)
-          .backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary'))
-          .id('playback-toggle').enabled(this.viewState.recovering || this.canControl() || this.canRetryPlayback())
-          .onClick(() => { this.togglePlayback(); })
-        Button({ type: ButtonType.Normal }) {
-          SymbolGlyph($r('sys.symbol.goforward_15')).fontSize(28).fontColor([$r('app.color.yuqu_ink')])
-        }.quietAction().playerAction(1).accessibilityText('前进15秒')
-          .id('playback-forward').enabled(this.canControl())
-          .onClick(() => { void AccountSync.getInstance().seek(this.viewState.positionMs + 15000); })
-        Button(`${this.account.speed}× ${this.account.looping ? '循环' : '设置'}`).quietAction().playerAction(1.25).id('player-settings')
-          .accessibilityText(`播放设置，${this.account.speed} 倍速，循环${this.account.looping ? '开启' : '关闭'}`)
-          .onClick(() => { this.showPlayerOptions = !this.showPlayerOptions; })
+        ActionIcon({ glyph: 'rewind', label: '后退15秒', available: this.canControl(), wide: true,
+          controlId: 'playback-back',
+          onInvoke: () => { void AccountSync.getInstance().seek(this.viewState.positionMs - 15000); } }).layoutWeight(1)
+        if (this.account.loggedIn && !this.account.owner && !this.viewState.recovering) {
+          ActionIcon({ glyph: 'device', label: '在此设备播放',
+            primary: true,
+            available: !this.account.busy && this.account.audioAvailable && this.account.mediaVersionId.length > 0,
+            wide: true,
+            controlId: 'listen-takeover',
+            onInvoke: () => { void AccountSync.getInstance().takeover(); } }).layoutWeight(1.7)
+        } else {
+          ActionIcon({ glyph: this.viewState.recovering ? 'close' : this.canRetryPlayback() ? 'retry' : this.viewState.playerState === 'playing' ? 'pause' : 'play', label: this.playbackActionLabel(),
+            primary: true, available: this.viewState.recovering || this.canControl() || this.canRetryPlayback(),
+            wide: true,
+            controlId: 'playback-toggle',
+            onInvoke: () => { this.togglePlayback(); } }).layoutWeight(1.7)
+        }
+        ActionIcon({ glyph: 'forward', label: '前进15秒', available: this.canControl(), wide: true,
+          controlId: 'playback-forward',
+          onInvoke: () => { void AccountSync.getInstance().seek(this.viewState.positionMs + 15000); } }).layoutWeight(1)
       }.width('100%')
-      if (this.account.loggedIn) {
-        Row({ space: 8 }) {
+      Row({ space: 6 }) {
+        if (this.account.loggedIn) {
           this.rememberMomentButton()
           if (this.canLocateChapter() && (!this.account.transcriptOpen || this.account.transcriptJob === null ||
             this.sentenceSearchOpen || !!this.account.searchView || this.account.summariesOpen)) {
             this.locateChapterButton()
           }
-          if (this.account.momentFeedback.length > 0) Text(this.account.momentFeedback).fontSize(12)
-            .fontColor($r('app.color.yuqu_muted')).layoutWeight(1)
-        }.width('100%')
-      }
-      if (this.account.loggedIn && !this.account.owner) {
-        Button('在此设备播放').quietAction().id('listen-takeover').enabled(!this.account.busy && this.account.audioAvailable && this.account.mediaVersionId.length > 0)
-          .onClick(() => { void AccountSync.getInstance().takeover(); })
+        }
+        Blank().layoutWeight(1)
+        if (this.account.looping) Image($r('app.media.yuqu_tool_loop')).width(18).height(18).accessibilityText('循环播放中')
+        Text(String(this.account.speed) + '×').fontSize(14).fontColor($r('app.color.yuqu_muted'))
+        ActionIcon({ glyph: 'settings', label: `播放设置，${this.account.speed} 倍速，循环${this.account.looping ? '开启' : '关闭'}`,
+          active: this.showPlayerOptions,
+          controlId: 'player-settings',
+          onInvoke: () => { this.showPlayerOptions = !this.showPlayerOptions; } })
+      }.width('100%')
+      if (this.account.loggedIn && this.account.momentFeedback.length > 0) {
+        Text(this.account.momentFeedback).fontSize(13).fontColor($r('app.color.yuqu_accent_ink'))
       }
       if (this.account.loggedIn && this.viewState.diagnosticIncidentId.length > 0 &&
         this.account.mediaVersionId === this.viewState.mediaVersionId) {
         this.diagnosticPrompt('playback')
       }
       if (this.showPlayerOptions) {
+        if (this.account.loggedIn && !this.account.owner && this.account.audioAvailable) {
+          Text('在此设备播放后可调整倍速和循环。').fontSize(13).fontColor($r('app.color.yuqu_muted'))
+        }
         Row({ space: 8 }) {
           ForEach(this.rates, (rate: number) => {
             Button(`${rate}×`).quietAction().layoutWeight(1)
               .backgroundColor(this.account.speed === rate ? $r('app.color.yuqu_accent_soft') : $r('app.color.yuqu_subtle'))
               .fontColor(this.account.speed === rate ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_ink'))
+              .accessibilityText(rate + ' 倍速').accessibilitySelected(this.account.speed === rate)
               .enabled(this.canControl())
-              .onClick(() => { void AccountSync.getInstance().setRate(rate); })
+              .onClick(() => { if (this.account.speed !== rate) void AccountSync.getInstance().setRate(rate); })
           }, (rate: number) => rate.toString())
         }.width('100%')
         Row() {
-          Text('循环播放').fontSize(14).layoutWeight(1)
+          Image($r('app.media.yuqu_tool_loop')).width(24).height(24).accessibilityLevel('no')
+          Blank()
           Toggle({ type: ToggleType.Switch, isOn: this.account.looping }).selectedColor($r('app.color.yuqu_accent_ink'))
             .enabled(this.canControl())
-            .onChange((enabled: boolean) => { void AccountSync.getInstance().setLooping(enabled); })
+            .accessibilityText('循环播放').onChange((enabled: boolean) => { if (enabled !== this.account.looping) void AccountSync.getInstance().setLooping(enabled); })
         }.width('100%')
         if (this.account.loggedIn && this.account.mediaVersionId !== 'fixture-pcm-v1' && this.account.audioAvailable) {
           if (this.account.owner && this.account.mediaVersionId === this.viewState.mediaVersionId && this.viewState.ready) {
@@ -981,12 +1145,14 @@ struct Index {
               Text(this.viewState.cacheBytes > 0 ? this.formatBytes(this.viewState.cacheBytes) : '本期音频')
                 .layoutWeight(1).fontSize(14).fontWeight(FontWeight.Medium)
               if (this.viewState.cacheStatus === 'downloading') {
-                Button('取消下载').quietAction().id('playback-download-cancel')
-                  .onClick(() => { PlaybackService.getInstance().cancelEpisodeDownload(); })
+                ActionIcon({ glyph: 'close', label: '取消下载',
+                  controlId: 'playback-download-cancel',
+                  onInvoke: () => { PlaybackService.getInstance().cancelEpisodeDownload(); } })
               } else if (this.viewState.cacheStatus !== 'ready') {
-                Button(this.viewState.cacheStatus === 'failed' ? '重试下载' : '下载本期').quietAction().id('playback-download')
-                  .enabled(!this.account.busy && !this.viewState.recovering)
-                  .onClick(() => { PlaybackService.getInstance().downloadEpisode(); })
+                ActionIcon({ glyph: this.viewState.cacheStatus === 'failed' ? 'retry' : 'download', label: this.viewState.cacheStatus === 'failed' ? '重试下载' : '下载本期',
+                  available: !this.account.busy && !this.viewState.recovering,
+                  controlId: 'playback-download',
+                  onInvoke: () => { PlaybackService.getInstance().downloadEpisode(); } })
               }
             }.width('100%')
             Text('按需在线播放。下载完成后本次可离线听，换集或退出登录后清理。')
@@ -1003,7 +1169,8 @@ struct Index {
           `正在下载本期 ${this.viewState.cachePercent}% · 请保持联网`)
           .id('playback-cache-status').fontSize(13).fontColor($r('app.color.yuqu_muted'))
       }
-    }.padding(16).width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.yuqu_surface')).borderRadius(16)
+    }.padding({ top: 10, bottom: 8 }).width('100%').alignItems(HorizontalAlign.Start)
+      .border({ width: { bottom: 0.5 }, color: $r('app.color.yuqu_line') })
   }
 
   @Builder
@@ -1013,16 +1180,18 @@ struct Index {
         Text(`正在阅读 · ${this.account.readingTitle}`).id('reading-title').fontSize(16).fontWeight(FontWeight.Medium)
         Text(this.account.readingArchived ? '音频已清理，文稿和对话仍可查看；选择片段或检索整期文稿提问。' : '查看这期文稿和对话，选择片段或检索整期文稿提问；当前播放保持不变。')
           .fontSize(12).fontColor($r('app.color.yuqu_muted'))
-        Button('返回当前节目').quietAction().id('reading-return').width('100%')
-          .onClick(() => { AccountSync.getInstance().returnToCurrent(); })
+        ActionIcon({ glyph: 'returning', label: '返回当前节目', wide: true,
+          controlId: 'reading-return',
+          onInvoke: () => { AccountSync.getInstance().returnToCurrent(); } })
       }.padding(16).width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.yuqu_subtle')).borderRadius(16)
     }
     if (!this.account.transcriptOpen) {
-      Button('查看文稿').quietAction().id('transcript-toggle').width('100%')
-        .onClick(() => {
+      ActionIcon({ glyph: 'document', label: '查看文稿', wide: true,
+        controlId: 'transcript-toggle',
+        onInvoke: () => {
           this.showTranscript();
           if (this.readingPlayback(this.account)) this.resumeTranscriptFollow();
-        })
+        } })
     }
   }
 
@@ -1030,8 +1199,9 @@ struct Index {
   private diagnosticPrompt(kind: string) {
     if (this.account.diagnosticKind !== kind) {
       Text(kind === 'playback' ? '本期播放遇到过问题，愿意上传日志帮助排查吗？' : '转写失败，愿意上传日志帮助排查吗？').fontSize(14)
-      Button('查看待上传日志').quietAction().id(`diagnostic-open-${kind}`)
-        .enabled(this.account.diagnosticPhase !== 'sending').onClick(() => { AccountSync.getInstance().previewDiagnostic(kind); })
+      ActionIcon({ glyph: 'document', label: '查看待上传日志', available: this.account.diagnosticPhase !== 'sending',
+        controlId: `diagnostic-open-${kind}`,
+        onInvoke: () => { AccountSync.getInstance().previewDiagnostic(kind); } })
     } else if (this.account.diagnosticPhase === 'sent') {
       Text(`日志已上传，受理编号 ${this.account.diagnosticId}`).fontSize(14).copyOption(CopyOptions.LocalDevice).id(`diagnostic-receipt-${kind}`)
     } else {
@@ -1051,21 +1221,25 @@ struct Index {
         Text(this.account.diagnosticError).fontSize(13).fontColor($r('app.color.yuqu_danger'))
       }
       Row({ space: 8 }) {
-        Button('取消').quietAction().enabled(this.account.diagnosticPhase !== 'sending').id(`diagnostic-cancel-${kind}`)
-          .onClick(() => { AccountSync.getInstance().cancelDiagnostic(reportId); })
-        Button(this.account.diagnosticPhase === 'sending' ? '正在上传…' :
-          this.account.diagnosticPhase === 'failed' ? '重试上传' : '确认上传').quietAction()
-          .enabled(this.account.diagnosticPhase !== 'sending').id(`diagnostic-send-${kind}`)
-          .onClick(() => { void AccountSync.getInstance().submitDiagnostic(reportId); })
+        ActionIcon({ glyph: 'close', label: '取消', available: this.account.diagnosticPhase !== 'sending',
+          controlId: `diagnostic-cancel-${kind}`,
+          onInvoke: () => { AccountSync.getInstance().cancelDiagnostic(reportId); } })
+        ActionIcon({ glyph: this.account.diagnosticPhase === 'failed' ? 'retry' : 'upload', label: this.account.diagnosticPhase === 'sending' ? '正在上传…' :
+          this.account.diagnosticPhase === 'failed' ? '重试上传' : '确认上传',
+          pending: this.account.diagnosticPhase === 'sending',
+          available: this.account.diagnosticPhase !== 'sending',
+          controlId: `diagnostic-send-${kind}`,
+          onInvoke: () => { void AccountSync.getInstance().submitDiagnostic(reportId); } })
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   private locateChapterButton() {
-    Button('定位当前章').quietAction().fontSize(13).id('chapters-locate')
-      .enabled(!this.account.stale && !this.dragging && !this.account.chaptersBusy && !this.account.busy)
-      .onClick(() => { this.locateCurrentChapter(); })
+    ActionIcon({ glyph: 'locate', label: '定位当前章',
+      available: !this.account.stale && !this.dragging && !this.account.chaptersBusy && !this.account.busy,
+      controlId: 'chapters-locate',
+      onInvoke: () => { this.locateCurrentChapter(); } })
   }
 
   @Builder
@@ -1073,11 +1247,15 @@ struct Index {
     if (this.account.selectedSegmentIds.length > 0) {
       Row({ space: 6 }) {
         Text(`已选 ${this.account.selectedSegmentIds.length} 句`).layoutWeight(1).fontSize(14).fontWeight(FontWeight.Medium)
-        Button('提问').quietAction().id('selection-ask')
-          .onClick(() => { AccountSync.getInstance().askSelection(); this.showChat(); })
-        Button('收藏').quietAction().id('selection-save').enabled(!this.account.savedBusy)
-          .onClick(() => { void AccountSync.getInstance().saveSelection(); })
-        Button('取消').quietAction().id('selection-cancel').onClick(() => { AccountSync.getInstance().clearSelection(); })
+        ActionIcon({ glyph: 'chat', label: '提问',
+          controlId: 'selection-ask',
+          onInvoke: () => { AccountSync.getInstance().askSelection(); this.showChat(); } })
+        ActionIcon({ glyph: 'saved', label: '收藏', available: !this.account.savedBusy,
+          controlId: 'selection-save',
+          onInvoke: () => { void AccountSync.getInstance().saveSelection(); } })
+        ActionIcon({ glyph: 'close', label: '取消',
+          controlId: 'selection-cancel',
+          onInvoke: () => { AccountSync.getInstance().clearSelection(); } })
       }.width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
     } else if ((this.readingPlayback(this.account) || this.account.chaptersOpen) && !this.account.summariesOpen &&
       !this.sentenceSearchOpen && !this.account.searchView) {
@@ -1087,17 +1265,19 @@ struct Index {
         }
         if (this.canLocateChapter()) this.locateChapterButton()
         if (!this.account.chaptersOpen) {
-          Button(this.followTranscript ? '跟读中' : '跟随播放').quietAction().id('transcript-follow')
-            .accessibilityText(this.followTranscript ? '暂停文稿自动滚动' : '回到播放位置并跟读')
-            .onClick(() => { if (this.followTranscript) this.pauseTranscriptFollow(); else this.resumeTranscriptFollow(); })
+          ActionIcon({ glyph: 'follow', label: this.followTranscript ? '暂停文稿自动滚动' : '回到播放位置并跟读',
+            active: this.followTranscript,
+            controlId: 'transcript-follow',
+            onInvoke: () => { if (this.followTranscript) this.pauseTranscriptFollow(); else this.resumeTranscriptFollow(); } })
         } else if (this.account.chapterContext === null &&
           ((this.account.chaptersPage?.chapters.length ?? 0) > 0 || !!this.account.chaptersQuery)) {
-          Button('查找章节').quietAction().fontSize(13).id('chapters-find-shortcut')
-            .onClick(() => {
+          ActionIcon({ glyph: 'search', label: '查找章节',
+            controlId: 'chapters-find-shortcut',
+            onInvoke: () => {
               this.chapterFocusId = ''; this.restoreChapterScroll = false;
               this.readerScroller.scrollTo({ xOffset: 0, yOffset: Math.max(0, this.chapterTopOffset - 12), animation: false });
               this.getUIContext().getFocusController().requestFocus('chapter-query');
-            })
+            } })
         }
       }.width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
     }
@@ -1107,7 +1287,7 @@ struct Index {
   private transcriptPanel() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Text(this.transcriptStatus()).id('transcript-status').fontSize(16).layoutWeight(1)
+        Text(this.transcriptStatus()).id('transcript-status').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.yuqu_ink')).layoutWeight(1)
         if (this.account.transcriptJob !== null) {
           Text(this.account.transcriptJob.sourceLabel ?? '自动转写').fontSize(12).fontColor($r('app.color.yuqu_muted'))
         }
@@ -1119,8 +1299,9 @@ struct Index {
           Text(this.account.transcriptJob.error).fontSize(13).fontColor($r('app.color.yuqu_danger'))
         }
         if (this.account.transcriptJob.status === 'failed' && !this.account.readingArchived) {
-          Button('重试转写').quietAction().id('transcript-retry').enabled(!this.account.transcriptBusy)
-            .onClick(() => { void AccountSync.getInstance().refreshTranscript(true); })
+          ActionIcon({ glyph: 'retry', label: '重试转写', available: !this.account.transcriptBusy,
+            controlId: 'transcript-retry',
+            onInvoke: () => { void AccountSync.getInstance().refreshTranscript(true); } })
         }
         if (this.account.transcriptDiagnosticAvailable) {
           this.diagnosticPrompt('transcription')
@@ -1128,14 +1309,23 @@ struct Index {
       }
       if (this.account.transcriptError.length > 0) {
         Text(this.account.transcriptError).id('transcript-error').fontSize(13).fontColor($r('app.color.yuqu_danger'))
+        ActionIcon({ glyph: 'refresh', label: '重新读取文稿', available: !this.account.transcriptBusy,
+          controlId: 'transcript-reload',
+          onInvoke: () => { void AccountSync.getInstance().refreshTranscript(); } })
       }
       Row({ space: 6 }) {
-        Button(this.account.chaptersOpen ? '收起章节' : '章节目录').quietAction().playerAction(1).id('chapters-toggle')
-          .onClick(() => { this.toggleTranscriptTool('chapters'); })
-        Button(this.account.summariesOpen ? '收起总结' : '总结').quietAction().id('summaries-toggle').layoutWeight(1)
-          .onClick(() => { this.toggleTranscriptTool('summaries'); })
-        Button(this.sentenceSearchOpen ? '收起搜索' : '搜索').quietAction().id('transcript-search-toggle').layoutWeight(1)
-          .onClick(() => { this.toggleTranscriptTool('search'); })
+        ActionIcon({ glyph: 'contents', label: this.account.chaptersOpen ? '收起章节' : '章节目录',
+          active: this.account.chaptersOpen, wide: true,
+          controlId: 'chapters-toggle',
+          onInvoke: () => { this.toggleTranscriptTool('chapters'); } }).layoutWeight(1)
+        ActionIcon({ glyph: 'summary', label: this.account.summariesOpen ? '收起总结' : '总结',
+          active: this.account.summariesOpen, wide: true,
+          controlId: 'summaries-toggle',
+          onInvoke: () => { this.toggleTranscriptTool('summaries'); } }).layoutWeight(1)
+        ActionIcon({ glyph: 'search', label: this.sentenceSearchOpen ? '收起搜索' : '搜索', active: this.sentenceSearchOpen,
+          wide: true,
+          controlId: 'transcript-search-toggle',
+          onInvoke: () => { this.toggleTranscriptTool('search'); } }).layoutWeight(1)
       }.width('100%')
       if (this.account.chaptersOpen) {
         Column({ space: 10 }) {
@@ -1146,7 +1336,8 @@ struct Index {
           }
           if (this.account.chaptersError.length > 0) {
             Text(this.account.chaptersError).id('chapters-error').fontSize(13).fontColor($r('app.color.yuqu_danger'))
-            Button('重试读取章节').quietAction().enabled(!this.account.chaptersBusy).onClick(() => { void AccountSync.getInstance().refreshChapters(); })
+            ActionIcon({ glyph: 'retry', label: '重试读取章节', available: !this.account.chaptersBusy,
+              onInvoke: () => { void AccountSync.getInstance().refreshChapters(); } })
           }
           if (this.account.chapterContext !== null) {
             Text(`章节 · ${this.account.chapterContext.title}`).fontSize(16).fontWeight(FontWeight.Medium)
@@ -1168,11 +1359,14 @@ struct Index {
                       .maxLength(80).layoutWeight(1).fontSize(14).enterKeyType(EnterKeyType.Search)
                       .onChange((value: string) => { this.chapterInput = value; })
                       .onSubmit(() => { this.searchChapters(this.chapterInput); })
-                    Button('查找').quietAction().id('chapter-find').fontSize(13)
-                      .enabled(!this.account.chaptersBusy && (!!this.chapterInput.trim() || !!this.account.chaptersQuery))
-                      .onClick(() => { this.searchChapters(this.chapterInput); })
+                    ActionIcon({ glyph: 'search', label: '查找',
+                      available: !this.account.chaptersBusy && (!!this.chapterInput.trim() || !!this.account.chaptersQuery),
+                      controlId: 'chapter-find',
+                      onInvoke: () => { this.searchChapters(this.chapterInput); } })
                     if (this.account.chaptersQuery.length > 0) {
-                      Button('清除').quietAction().id('chapter-clear').fontSize(13).onClick(() => { this.searchChapters(''); })
+                      ActionIcon({ glyph: 'close', label: '清除',
+                        controlId: 'chapter-clear',
+                        onInvoke: () => { this.searchChapters(''); } })
                     }
                   }.width('100%')
                 }
@@ -1181,23 +1375,30 @@ struct Index {
                   .id('chapters-status').fontSize(13).fontColor($r('app.color.yuqu_muted'))
                 if (['queued','running'].includes(this.account.chaptersPage.document.status)) {
                   if (!this.account.chaptersPage.bridgeOnline) Text('章节生成服务暂未连接，任务会保留等待。').fontSize(12)
-                  Button('停止整理章节').quietAction().enabled(!this.account.chaptersBusy).onClick(() => { void AccountSync.getInstance().chapterAction('cancel'); })
+                  ActionIcon({ glyph: 'stop', label: '停止整理章节', available: !this.account.chaptersBusy,
+                    onInvoke: () => { void AccountSync.getInstance().chapterAction('cancel'); } })
                 }
                 if (['failed','cancelled'].includes(this.account.chaptersPage.document.status)) {
-                  Button('继续整理章节').quietAction().enabled(!this.account.chaptersBusy).onClick(() => { void AccountSync.getInstance().chapterAction('retry'); })
+                  ActionIcon({ glyph: 'retry', label: '继续整理章节', available: !this.account.chaptersBusy,
+                    onInvoke: () => { void AccountSync.getInstance().chapterAction('retry'); } })
                 }
               }
               if (this.account.chaptersPage.canGenerate) {
-                Button('生成章节').quietAction().id('chapters-generate').enabled(!this.account.chaptersBusy).onClick(() => { void AccountSync.getInstance().chapterAction('generate'); })
+                ActionIcon({ glyph: 'generate', label: '生成章节', available: !this.account.chaptersBusy,
+                  controlId: 'chapters-generate',
+                  onInvoke: () => { void AccountSync.getInstance().chapterAction('generate'); } })
               } else if (this.account.chaptersPage.document === null) {
                 Text('整期文稿完成后可生成章节。').fontSize(13).fontColor($r('app.color.yuqu_muted'))
               }
               if (this.account.chaptersCanPrevious || this.account.chaptersPage.nextAfter !== null) {
                 Row({ space: 8 }) {
-                  Button('上一页章节').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chaptersBusy && this.account.chaptersCanPrevious)
-                    .onClick(() => { this.turnChapters(false); })
-                  Button('下一页章节').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chaptersBusy && this.account.chaptersPage?.nextAfter !== null)
-                    .onClick(() => { this.turnChapters(true); })
+                  ActionIcon({ glyph: 'previous', label: '上一页章节',
+                    available: !this.account.chaptersBusy && this.account.chaptersCanPrevious, wide: true,
+                    onInvoke: () => { this.turnChapters(false); } }).layoutWeight(1)
+                  ActionIcon({ glyph: 'next', label: '下一页章节',
+                    available: !this.account.chaptersBusy && this.account.chaptersPage?.nextAfter !== null,
+                    wide: true,
+                    onInvoke: () => { this.turnChapters(true); } }).layoutWeight(1)
                 }.width('100%')
               }
               ForEach(this.account.chaptersPage.chapters, (chapter: Chapter, index: number) => {
@@ -1207,17 +1408,18 @@ struct Index {
                   Text(chapter.title).fontSize(15).fontWeight(FontWeight.Medium).width('100%')
                   Row({ space: 6 }) {
                     if (this.readingAudioAvailable() && this.account.chaptersPage?.audioAvailable === true && chapter.endMs > chapter.startMs) {
-                      Button('从本章连播').quietAction().playerAction(1.18)
-                        .backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary'))
-                        .enabled(!this.account.busy)
-                        .onClick(() => { void AccountSync.getInstance().takeover(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs); })
-                      Button('只听本章').quietAction().playerAction(1).backgroundColor($r('app.color.yuqu_surface')).enabled(!this.account.busy)
-                        .onClick(() => { void AccountSync.getInstance().playExcerpt(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs, chapter.endMs); })
+                      ActionIcon({ glyph: 'continuous', label: '从本章连播' + '，' + chapter.title + '，' + this.formatTime(chapter.startMs),
+                        primary: true, available: !this.account.busy, wide: true,
+                        onInvoke: () => { void AccountSync.getInstance().takeover(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs); } }).layoutWeight(1.18)
+                      ActionIcon({ glyph: 'excerpt', label: '只听本章' + '，' + chapter.title + '，' + this.formatTime(chapter.startMs),
+                        available: !this.account.busy, wide: true,
+                        onInvoke: () => { void AccountSync.getInstance().playExcerpt(this.account.readingMediaVersionId || this.account.mediaVersionId, chapter.startMs, chapter.endMs); } }).layoutWeight(1)
                     } else if (chapter.endMs <= chapter.startMs) {
                       Text('无可播放时长').fontSize(12).fontColor($r('app.color.yuqu_muted')).layoutWeight(1.5)
                     }
-                    Button('查看文稿').quietAction().playerAction(1).backgroundColor(Color.Transparent)
-                      .fontColor($r('app.color.yuqu_accent_ink')).onClick(() => { this.openChapterContext(chapter); })
+                    ActionIcon({ glyph: 'document', label: '查看文稿' + '，' + chapter.title + '，' + this.formatTime(chapter.startMs),
+                      wide: true,
+                      onInvoke: () => { this.openChapterContext(chapter); } }).layoutWeight(1)
                   }.width('100%')
                 }.width('100%').padding(10).borderRadius(10).alignItems(HorizontalAlign.Start)
                   .backgroundColor(this.chapterPlaying(chapter) ? $r('app.color.yuqu_accent_soft') : $r('app.color.yuqu_subtle'))
@@ -1225,10 +1427,13 @@ struct Index {
               }, (chapter: Chapter) => `${chapter.id}:${chapter.number}:${chapter.title}:${chapter.endMs}:${this.account.chapterLocateRevision}`)
               if (this.account.chaptersCanPrevious || this.account.chaptersPage.nextAfter !== null) {
                 Row({ space: 8 }) {
-                  Button('上一页章节').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chaptersBusy && this.account.chaptersCanPrevious)
-                    .onClick(() => { this.turnChapters(false); })
-                  Button('下一页章节').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chaptersBusy && this.account.chaptersPage?.nextAfter !== null)
-                    .onClick(() => { this.turnChapters(true); })
+                  ActionIcon({ glyph: 'previous', label: '上一页章节',
+                    available: !this.account.chaptersBusy && this.account.chaptersCanPrevious, wide: true,
+                    onInvoke: () => { this.turnChapters(false); } }).layoutWeight(1)
+                  ActionIcon({ glyph: 'next', label: '下一页章节',
+                    available: !this.account.chaptersBusy && this.account.chaptersPage?.nextAfter !== null,
+                    wide: true,
+                    onInvoke: () => { this.turnChapters(true); } }).layoutWeight(1)
                 }.width('100%')
               }
             }
@@ -1251,7 +1456,8 @@ struct Index {
           Text('总结依据生成时冻结的整期文稿；展开要点后才读取依据，便于逐条核对。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
           if (this.account.summariesError.length > 0) {
             Text(this.account.summariesError).id('summaries-error').fontSize(13).fontColor($r('app.color.yuqu_danger'))
-            Button('重试读取总结').quietAction().enabled(!this.account.summariesBusy).onClick(() => { void AccountSync.getInstance().refreshSummaries(); })
+            ActionIcon({ glyph: 'retry', label: '重试读取总结', available: !this.account.summariesBusy,
+              onInvoke: () => { void AccountSync.getInstance().refreshSummaries(); } })
           }
           if (this.account.summariesPage === null && this.account.summariesError.length === 0) Text('正在读取总结…').fontSize(13)
           if (this.account.summariesPage !== null) {
@@ -1262,14 +1468,19 @@ struct Index {
                 .id('summaries-status').fontSize(13)
               if (this.account.summariesPage.document.status === 'queued' || this.account.summariesPage.document.status === 'running') {
                 if (!this.account.summariesPage.bridgeOnline) Text('总结服务暂未连接，任务会保留等待。').fontSize(12)
-                Button('停止整理总结').quietAction().enabled(!this.account.summariesBusy).onClick(() => { void AccountSync.getInstance().summaryAction('cancel'); })
+                ActionIcon({ glyph: 'stop', label: '停止整理总结', available: !this.account.summariesBusy,
+                  onInvoke: () => { void AccountSync.getInstance().summaryAction('cancel'); } })
               }
               if (this.account.summariesPage.document.status === 'failed' || this.account.summariesPage.document.status === 'cancelled') {
-                Button('继续整理总结').quietAction().enabled(!this.account.summariesBusy).onClick(() => { void AccountSync.getInstance().summaryAction('retry'); })
+                ActionIcon({ glyph: 'retry', label: '继续整理总结', available: !this.account.summariesBusy,
+                  onInvoke: () => { void AccountSync.getInstance().summaryAction('retry'); } })
               }
             }
             if (this.account.summariesPage.canGenerate) {
-              Button(this.account.summariesPage.document === null ? '生成总结' : '重新整理总结').quietAction().id('summaries-generate').enabled(!this.account.summariesBusy).onClick(() => { void AccountSync.getInstance().summaryAction('generate'); })
+              ActionIcon({ glyph: 'generate', label: this.account.summariesPage.document === null ? '生成总结' : '重新整理总结',
+                available: !this.account.summariesBusy,
+                controlId: 'summaries-generate',
+                onInvoke: () => { void AccountSync.getInstance().summaryAction('generate'); } })
               if (this.account.summariesPage.document !== null) Text('可按主题重新完整整理，原总结记录保留。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
             }
             if (this.account.summariesPage.overview !== null) {
@@ -1283,10 +1494,13 @@ struct Index {
             }, (part: SummaryPart) => `${part.id}:${part.index}:${part.endMs}`)
               if (this.account.summariesCanPrevious || this.account.summariesPage.nextAfter !== null) {
                 Row({ space: 8 }) {
-                  Button('上一页总结').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.summariesBusy && this.account.summariesCanPrevious)
-                    .onClick(() => { AccountSync.getInstance().previousSummaries(); })
-                  Button('下一页总结').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.summariesBusy && this.account.summariesPage?.nextAfter !== null)
-                    .onClick(() => { AccountSync.getInstance().nextSummaries(); })
+                  ActionIcon({ glyph: 'previous', label: '上一页总结',
+                    available: !this.account.summariesBusy && this.account.summariesCanPrevious, wide: true,
+                    onInvoke: () => { AccountSync.getInstance().previousSummaries(); } }).layoutWeight(1)
+                  ActionIcon({ glyph: 'next', label: '下一页总结',
+                    available: !this.account.summariesBusy && this.account.summariesPage?.nextAfter !== null,
+                    wide: true,
+                    onInvoke: () => { AccountSync.getInstance().nextSummaries(); } }).layoutWeight(1)
                 }.width('100%')
               }
             if (!this.account.summariesPage.audioAvailable) Text('音频已清理，总结与冻结依据仍可阅读。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
@@ -1296,17 +1510,22 @@ struct Index {
       if (this.sentenceSearchOpen) {
         Row({ space: 8 }) {
           TextInput({ text: this.searchText, placeholder: '搜索本集文稿' }).id('transcript-search-input').layoutWeight(1)
+            .enterKeyType(EnterKeyType.Search)
             .onChange((value: string) => { this.searchText = value; })
-          Button(this.account.searchBusy ? '搜索中' : '搜索').quietAction().id('transcript-search')
-            .enabled(!this.account.searchBusy && this.searchText.trim().length > 0)
-            .onClick(() => { this.contextFocusId = ''; this.restoreSearchScroll = false; void AccountSync.getInstance().searchTranscript(this.searchText); })
+            .onSubmit(() => { this.searchSentences(); })
+          ActionIcon({ glyph: 'search', label: this.account.searchBusy ? '搜索中' : '搜索', pending: this.account.searchBusy,
+            available: !this.account.searchBusy && this.searchText.trim().length > 0,
+            controlId: 'transcript-search',
+            onInvoke: () => { this.searchSentences(); } })
         }.width('100%')
       }
       if (this.account.searchError.length > 0) Text(this.account.searchError).fontSize(12).fontColor($r('app.color.yuqu_danger'))
       if (this.account.searchView === 'context') {
         Text(`查看 ${this.formatTime(this.account.searchContextMs)} 附近的上下文`).fontSize(15).fontWeight(FontWeight.Medium)
         Text('这里显示当前文稿，原搜索结果与已固定原文仍保留。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
-        Button('返回搜索结果').quietAction().id('search-return').onClick(() => { this.returnToSearch(); })
+        ActionIcon({ glyph: 'returning', label: '返回搜索结果',
+          controlId: 'search-return',
+          onInvoke: () => { this.returnToSearch(); } })
         if (this.account.transcriptLoaded && !this.account.transcriptBusy && this.account.transcriptError.length === 0 &&
           !this.account.transcriptSegments.some((segment: TranscriptSegment) => segment.id === this.account.searchContextId)) {
           Text('当前页未找到原命中片段，可返回搜索结果查看保存时的原文。').fontSize(13).fontColor($r('app.color.yuqu_muted'))
@@ -1315,7 +1534,8 @@ struct Index {
       if (this.account.searchView === 'results') {
         Column({ space: 12 }) {
         Text(`搜索“${this.account.searchQuery}” · 已显示 ${this.account.searchResults.length} 处 · 截至 ${this.formatTime(this.account.searchThroughMs)}`).fontSize(12)
-        Button('返回文稿').quietAction().onClick(() => { this.sentenceSearchOpen = false; AccountSync.getInstance().clearSearch(); })
+        ActionIcon({ glyph: 'back', label: '返回文稿',
+          onInvoke: () => { this.closeSearch(); } })
         if (!this.account.searchBusy && this.account.searchResults.length === 0 && this.account.searchError.length === 0) Text('没有找到匹配片段').fontSize(13)
         ForEach(this.account.searchResults, (result: SearchResult) => {
           Column({ space: 6 }) {
@@ -1327,17 +1547,19 @@ struct Index {
               })
             }.fontSize(14).width('100%')
             Row({ space: 6 }) {
-              Button('上下文').quietAction().fontSize(12).layoutWeight(1).onClick(() => { this.openSearchContext(result); })
-              Button('问这段').quietAction().fontSize(12).layoutWeight(1).onClick(() => { AccountSync.getInstance().askSearchResult(result); this.showChat(); })
-              Button('收藏').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.savedBusy)
-                .onClick(() => { void AccountSync.getInstance().saveSearchResult(result); })
+              ActionIcon({ glyph: 'context', label: '上下文', wide: true,
+                onInvoke: () => { this.openSearchContext(result); } }).layoutWeight(1)
+              ActionIcon({ glyph: 'chat', label: '问这段', wide: true,
+                onInvoke: () => { AccountSync.getInstance().askSearchResult(result); this.showChat(); } }).layoutWeight(1)
+              ActionIcon({ glyph: 'saved', label: '收藏', available: !this.account.savedBusy, wide: true,
+                onInvoke: () => { void AccountSync.getInstance().saveSearchResult(result); } }).layoutWeight(1)
             }.width('100%')
-            Button('回听这一段').quietAction().fontSize(12).enabled(!this.account.busy && !this.account.readingArchived)
-              .onClick(() => { void AccountSync.getInstance().playExcerpt(this.account.readingMediaVersionId || this.account.mediaVersionId, result.startMs, result.endMs); })
+            ActionIcon({ glyph: 'play', label: '回听这一段', available: !this.account.busy && !this.account.readingArchived,
+              onInvoke: () => { void AccountSync.getInstance().playExcerpt(this.account.readingMediaVersionId || this.account.mediaVersionId, result.startMs, result.endMs); } })
           }.padding(10).width('100%').backgroundColor($r('app.color.yuqu_subtle')).borderRadius(8)
         }, (result: SearchResult) => `${result.id}:${result.text}`)
-        if (this.account.searchCanNext) Button('更多搜索结果').quietAction().enabled(!this.account.searchBusy)
-          .onClick(() => { void AccountSync.getInstance().searchTranscript(this.account.searchQuery, true); })
+        if (this.account.searchCanNext) ActionIcon({ glyph: 'collapse', label: '更多搜索结果', available: !this.account.searchBusy, wide: true,
+          onInvoke: () => { void AccountSync.getInstance().searchTranscript(this.account.searchQuery, true); } })
         }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange(() => {
           if (this.restoreSearchScroll && this.account.searchView === 'results') {
             this.restoreSearchScroll = false;
@@ -1375,37 +1597,43 @@ struct Index {
         Row({ space: 8 }) {
           if (this.account.readingMediaVersionId && this.account.readingMediaVersionId !== this.account.mediaVersionId &&
             this.account.transcriptCanPrevious) {
-            Button('从头查看').quietAction().id('transcript-current').enabled(!this.account.transcriptBusy)
-              .onClick(() => { AccountSync.getInstance().transcriptNearCurrent(); })
+            ActionIcon({ glyph: 'earlier', label: '从头查看', available: !this.account.transcriptBusy,
+              controlId: 'transcript-current',
+              onInvoke: () => { AccountSync.getInstance().transcriptNearCurrent(); } })
           }
-          Button('上一段').quietAction().id('transcript-previous').layoutWeight(1)
-            .enabled(!this.account.transcriptBusy && this.account.transcriptCanPrevious)
-            .onClick(() => { this.pauseTranscriptFollow(); AccountSync.getInstance().previousTranscriptPage(); })
-          Button('下一段').quietAction().id('transcript-next').layoutWeight(1)
-            .enabled(!this.account.transcriptBusy && this.account.transcriptCanNext)
-            .onClick(() => { this.pauseTranscriptFollow(); AccountSync.getInstance().nextTranscriptPage(); })
+          ActionIcon({ glyph: 'previous', label: '上一段',
+            available: !this.account.transcriptBusy && this.account.transcriptCanPrevious, wide: true,
+            controlId: 'transcript-previous',
+            onInvoke: () => { this.pauseTranscriptFollow(); AccountSync.getInstance().previousTranscriptPage(); } }).layoutWeight(1)
+          ActionIcon({ glyph: 'next', label: '下一段',
+            available: !this.account.transcriptBusy && this.account.transcriptCanNext, wide: true,
+            controlId: 'transcript-next',
+            onInvoke: () => { this.pauseTranscriptFollow(); AccountSync.getInstance().nextTranscriptPage(); } }).layoutWeight(1)
         }.width('100%')
         Text(`从 ${this.formatTime(Math.max(0, this.account.transcriptPageCursor + 1) * 30000)} 开始${this.account.transcriptBusy ? ' · 更新中' : ''}`)
           .fontSize(12).fontColor($r('app.color.yuqu_muted'))
       }
       }
-    }.padding(16).width('100%').alignItems(HorizontalAlign.Start)
-      .backgroundColor($r('app.color.yuqu_surface')).borderRadius(16)
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   private savedList() {
     Column({ space: 12 }) {
-      Text(this.account.savedThisEpisode ? '本集收藏' : '全部收藏').fontSize(20).fontWeight(FontWeight.Bold)
       Row({ space: 8 }) {
-        Button('全部收藏').quietAction().fontSize(12).layoutWeight(1).enabled(this.editingSaved.length === 0).onClick(() => { AccountSync.getInstance().setSavedOpen(true, false); })
-        Button('本集收藏').quietAction().fontSize(12).layoutWeight(1).enabled(this.editingSaved.length === 0).onClick(() => { AccountSync.getInstance().setSavedOpen(true, true); })
-        Button('刷新').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.savedBusy && this.editingSaved.length === 0)
-          .onClick(() => { void AccountSync.getInstance().refreshSaved(false, true); })
+        ActionIcon({ glyph: 'collection', label: '全部收藏', active: !this.account.savedThisEpisode,
+          available: this.editingSaved.length === 0, wide: true,
+          onInvoke: () => { AccountSync.getInstance().setSavedOpen(true, false); } }).layoutWeight(1)
+        ActionIcon({ glyph: 'saved', label: '本集收藏', active: this.account.savedThisEpisode,
+          available: this.editingSaved.length === 0, wide: true,
+          onInvoke: () => { AccountSync.getInstance().setSavedOpen(true, true); } }).layoutWeight(1)
+        ActionIcon({ glyph: 'refresh', label: '刷新', available: !this.account.savedBusy && this.editingSaved.length === 0,
+          wide: true,
+          onInvoke: () => { void AccountSync.getInstance().refreshSaved(false, true); } }).layoutWeight(1)
       }.width('100%')
       if (this.account.savedError.length > 0) Text(this.account.savedError).fontColor($r('app.color.yuqu_danger')).fontSize(13)
       if (this.account.savedBusy) Text('正在更新收藏…').fontSize(13)
-      if (!this.account.savedBusy && this.account.savedItems.length === 0) Text('听到想留住的内容，点「记下刚才」即可收藏。').fontSize(14)
+      if (!this.account.savedBusy && !this.account.savedError && this.account.savedItems.length === 0) Text('听到喜欢的内容，可以收藏刚才的片段。').fontSize(14)
       if (this.editingSaved.length > 0 && !this.hasEditingSavedItem()) {
         this.savedNoteEditor()
       }
@@ -1417,37 +1645,43 @@ struct Index {
               .fontSize(14).fontColor($r('app.color.yuqu_accent_ink'))
           }
           if (item.content.question !== undefined) Text(item.content.question).fontSize(14).fontColor($r('app.color.yuqu_muted'))
-          if (item.content.text.length > 0) Text(item.content.text).fontSize(14).width('100%')
+          if (item.content.text.length > 0) Text(item.content.text).fontSize(16).lineHeight('26fp').fontColor($r('app.color.yuqu_ink')).width('100%')
           if (item.note.length > 0) Text(`我的备注：${item.note}`).fontSize(13).fontColor($r('app.color.yuqu_muted'))
           if (this.editingSaved === item.id) {
             this.savedNoteEditor()
           }
-          Button(item.note.length > 0 ? '编辑备注' : '添加备注').quietAction().fontSize(12)
-            .enabled(!this.account.savedBusy && this.editingSaved.length === 0)
-            .onClick(() => { this.beginNote(item); })
+          ActionIcon({ glyph: 'edit', label: (item.note.length > 0 ? '编辑备注' : '添加备注') + '，' + item.mediaTitle,
+            available: !this.account.savedBusy && this.editingSaved.length === 0,
+            onInvoke: () => { this.beginNote(item); } })
           if (item.source.kind === 'playback-moment' && item.audioAvailable && (item.source.positionMs ?? 0) > 0) {
-            Button('回听刚才').quietAction().fontSize(12).enabled(!this.account.busy)
-              .onClick(() => { void AccountSync.getInstance().replaySavedMoment(item); })
+            ActionIcon({ glyph: 'play', label: ('回听刚才') + '，' + item.mediaTitle, available: !this.account.busy,
+              onInvoke: () => { void AccountSync.getInstance().replaySavedMoment(item); } })
           }
           Row({ space: 8 }) {
-            Button('回到来源').quietAction().fontSize(12).layoutWeight(1)
-              .onClick(() => { this.showTranscript(); void AccountSync.getInstance().readSaved(item); })
-            Button('删除收藏').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.savedBusy)
-              .onClick(() => { this.confirmSavedRemoval(item); })
+            ActionIcon({ glyph: 'locate', label: (this.locatingSaved === item.id ? '正在定位…' : '回到来源') + '，' + item.mediaTitle,
+              pending: this.locatingSaved === item.id, available: !this.locatingSaved && !this.account.savedBusy,
+              wide: true,
+              onInvoke: () => { void this.openSaved(item); } }).layoutWeight(1)
+            ActionIcon({ glyph: 'delete', label: ('删除收藏') + '，' + item.mediaTitle, available: !this.account.savedBusy,
+              wide: true,
+              onInvoke: () => { this.confirmSavedRemoval(item); } }).layoutWeight(1)
           }.width('100%')
           if (!item.audioAvailable) Text('音频已清理，收藏与备注仍可阅读').fontSize(12).fontColor($r('app.color.yuqu_muted'))
-        }.padding(14).width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.yuqu_surface')).borderRadius(12)
+        }.padding({ top: 8, bottom: 12 }).width('100%').alignItems(HorizontalAlign.Start)
+          .border({ width: { bottom: 0.5 }, color: $r('app.color.yuqu_line') })
       }, (item: SavedItem) => `${item.id}:${item.updatedAt}:${item.audioAvailable}:${this.editingSaved === item.id}:${this.account.savedBusy}`)
-      if (this.account.savedCanNext) Button('更多收藏').quietAction().enabled(!this.account.savedBusy)
-        .onClick(() => { void AccountSync.getInstance().refreshSaved(true); })
+      if (this.account.savedCanNext) ActionIcon({ glyph: 'collapse', label: '更多收藏', available: !this.account.savedBusy, wide: true,
+          onInvoke: () => { void AccountSync.getInstance().refreshSaved(true); } })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   private rememberMomentButton() {
-    Button(this.account.momentButtonLabel).quietAction().id('remember-moment').fontSize(13)
-      .enabled(this.account.canRememberMoment && !this.dragging)
-      .onClick(() => { void AccountSync.getInstance().rememberMoment(); })
+    ActionIcon({ glyph: this.account.momentButtonLabel === '重试记下' ? 'retry' : 'moment', label: this.account.momentButtonLabel + '，' + (this.account.momentButtonLabel === '重试记下' ?
+        this.account.momentFeedback : this.account.title + '，' + this.formatTime(this.account.positionMs)),
+      available: this.account.canRememberMoment && !this.dragging,
+      controlId: 'remember-moment',
+      onInvoke: () => { void AccountSync.getInstance().rememberMoment(this.account.mediaVersionId, this.account.momentButtonLabel === '重试记下'); } })
   }
 
   @Builder
@@ -1461,12 +1695,15 @@ struct Index {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         this.rememberMomentButton()
         if (this.account.loggedIn && !this.account.owner) {
-          Button('本机播放').quietAction().id('mini-takeover').fontSize(12).enabled(!this.account.busy && this.account.audioAvailable)
-            .onClick(() => { void AccountSync.getInstance().takeover(); })
+          ActionIcon({ glyph: 'device', label: '本机播放',
+            available: !this.account.busy && this.account.audioAvailable && !!this.account.mediaVersionId,
+            controlId: 'mini-takeover',
+            onInvoke: () => { void AccountSync.getInstance().takeover(); } })
         } else {
-          Button(this.playbackActionLabel()).quietAction().id('mini-play-toggle').fontSize(12)
-            .enabled(this.viewState.recovering || this.canControl() || this.canRetryPlayback())
-            .onClick(() => { this.togglePlayback(); })
+          ActionIcon({ glyph: this.viewState.recovering ? 'close' : this.canRetryPlayback() ? 'retry' : this.viewState.playerState === 'playing' ? 'pause' : 'play', label: this.playbackActionLabel(),
+            available: this.viewState.recovering || this.canControl() || this.canRetryPlayback(),
+            controlId: 'mini-play-toggle',
+            onInvoke: () => { this.togglePlayback(); } })
         }
       }.width('100%')
       if (this.account.momentFeedback.length > 0) Text(this.account.momentFeedback).fontSize(12)
@@ -1477,10 +1714,14 @@ struct Index {
   @Builder
   private replayActions() {
     Row({ space: 8 }) {
-      Button(this.account.replayReturnLabel).quietAction().id('replay-return').fontSize(12).layoutWeight(1).enabled(!this.account.busy)
-        .onClick(() => { void AccountSync.getInstance().returnFromReplay(); })
-      Button('继续听').quietAction().id('replay-continue').fontSize(12).enabled(this.canControl())
-        .onClick(() => { void AccountSync.getInstance().continueReplay(); })
+      Text(this.account.replayReturnLabel.replace('在本机返回 ', '')).fontSize(14).fontColor($r('app.color.yuqu_muted'))
+      ActionIcon({ glyph: 'returning', label: this.account.replayReturnLabel, available: !this.account.busy,
+        wide: true,
+        controlId: 'replay-return',
+        onInvoke: () => { void AccountSync.getInstance().returnFromReplay(); } }).layoutWeight(1)
+      ActionIcon({ glyph: 'continuous', label: '继续听', available: this.canControl(),
+        controlId: 'replay-continue',
+        onInvoke: () => { void AccountSync.getInstance().continueReplay(); } })
     }.width('100%')
   }
 
@@ -1490,20 +1731,22 @@ struct Index {
       Text(this.account.readingMediaVersionId.length > 0 ? `阅读《${this.account.readingTitle}》 · ${this.formatTime(this.account.contentDurationMs)}` :
         `${this.formatTime(this.account.contentPositionMs)} / ${this.formatTime(this.account.contentDurationMs)} · ${this.account.playing ? '正在收听' : '已暂停'}`)
         .id('chat-playback-position').fontSize(13).fontColor($r('app.color.yuqu_muted'))
-      Text(!this.account.chatLoaded ? '正在读取对话…' : this.account.chatBridgeOnline ?
+      Text(!this.account.chatLoaded ? (this.account.chatError ? '对话未载入' : '正在读取对话…') : this.account.chatBridgeOnline ?
         'AI 已连接' : 'AI 暂未连接，问题会排队等待').id('chat-connection').fontSize(13).fontColor($r('app.color.yuqu_muted'))
       if (this.account.chatCanEarlier || !this.account.chatIsLatest) {
         Row({ space: 8 }) {
-          Button('更早记录').quietAction().id('chat-earlier').layoutWeight(1)
-            .enabled(!this.account.chatBusy && this.account.chatCanEarlier)
-            .onClick(() => { this.chatScrollTarget = 'earlier'; AccountSync.getInstance().earlierChat(); })
-          Button('最新记录').quietAction().id('chat-latest').layoutWeight(1)
-            .enabled(!this.account.chatBusy && !this.account.chatIsLatest)
-            .onClick(() => { this.chatScrollTarget = 'latest'; AccountSync.getInstance().latestChat(); })
+          ActionIcon({ glyph: 'earlier', label: '更早记录', available: !this.account.chatBusy && this.account.chatCanEarlier,
+            wide: true,
+            controlId: 'chat-earlier',
+            onInvoke: () => { this.chatScrollTarget = 'earlier'; AccountSync.getInstance().earlierChat(); } }).layoutWeight(1)
+          ActionIcon({ glyph: 'latest', label: '最新记录', available: !this.account.chatBusy && !this.account.chatIsLatest,
+            wide: true,
+            controlId: 'chat-latest',
+            onInvoke: () => { this.chatScrollTarget = 'latest'; AccountSync.getInstance().latestChat(); } }).layoutWeight(1)
         }.width('100%')
       }
       if (this.account.chatLoaded && this.account.chatTurns.length === 0) {
-        Text('可以问“刚才这段是什么意思”，回答会依据提问时的位置和已有文稿。').fontSize(14).fontColor($r('app.color.yuqu_muted'))
+        Text(this.account.readingMediaVersionId ? '选中文稿片段或检索整期文稿后提问。' : '回答会参考提问时的播放位置和已有文稿。').fontSize(14).fontColor($r('app.color.yuqu_muted'))
       }
       ForEach(this.account.chatTurns, (turn: ChatTurn) => {
         Column({ space: 10 }) {
@@ -1512,8 +1755,8 @@ struct Index {
             if (turn.scope === 'retrieval' && turn.retrieval !== undefined && turn.retrieval !== null) {
               Text(this.chatRetrievalMeta(turn)).fontSize(12).fontColor($r('app.color.yuqu_muted'))
             }
-            Text(turn.question).copyOption(CopyOptions.InApp).fontSize(16).width('100%')
-          }.padding(12).width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.yuqu_subtle')).borderRadius(14)
+            Text(turn.question).copyOption(CopyOptions.InApp).fontColor($r('app.color.yuqu_ink')).fontSize(16).lineHeight('25fp').width('100%')
+          }.padding(14).width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.yuqu_accent_soft')).borderRadius(10)
           Text(`AI · ${this.chatStatus(turn.status)}`).fontSize(12).fontColor($r('app.color.yuqu_muted'))
           if (turn.answer.length > 0) {
             Text() {
@@ -1521,32 +1764,35 @@ struct Index {
                 Span(piece.text).fontColor(piece.marked ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_ink'))
                   .onClick(() => { if (piece.marked) this.showCitations(turn, piece.text); })
               })
-            }.copyOption(CopyOptions.InApp).lineHeight(25).id(`chat-answer-${turn.id}`).fontSize(15).width('100%')
+            }.copyOption(CopyOptions.InApp).lineHeight('27fp').id(`chat-answer-${turn.id}`).fontSize(16).width('100%')
           } else if (turn.status === 'queued' || turn.status === 'running') {
             Text(turn.status === 'queued' ? '问题已保存，等待开始回答。' : '正在根据文稿整理回答…').fontSize(13).fontColor($r('app.color.yuqu_muted'))
           }
           if (turn.status === 'complete') {
             Row({ space: 8 }) {
               if (!this.chatRetrievalNoEvidence(turn)) {
-                Button('继续问这个话题').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chatBusy)
-                  .onClick(() => { AccountSync.getInstance().followTurn(turn.id); })
+                ActionIcon({ glyph: 'chat', label: '继续问这个话题', available: !this.account.chatBusy && !this.account.chatUnconfirmed,
+                  wide: true,
+                  onInvoke: () => { AccountSync.getInstance().followTurn(turn.id); } }).layoutWeight(1)
               } else {
-                Button('重新检索整期文稿').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chatBusy)
-                  .onClick(() => { AccountSync.getInstance().askRetrieval(); })
+                ActionIcon({ glyph: 'search', label: '重新检索整期文稿',
+                  available: !this.account.chatBusy && !this.account.chatUnconfirmed, wide: true,
+                  onInvoke: () => { AccountSync.getInstance().askRetrieval(); } }).layoutWeight(1)
               }
-              Button('收藏回答').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.savedBusy)
-                .onClick(() => { void AccountSync.getInstance().saveAnswer(turn.id); })
+              ActionIcon({ glyph: 'saved', label: '收藏回答', available: !this.account.savedBusy, wide: true,
+                onInvoke: () => { void AccountSync.getInstance().saveAnswer(turn.id); } }).layoutWeight(1)
             }.width('100%')
           }
           if (turn.error !== null) Text(turn.error).fontSize(13).fontColor($r('app.color.yuqu_danger'))
           if (turn.citations.length > 0) {
-            Button(this.expandedChatTurn === turn.id ? '收起引用' : `查看引用原文（${turn.citations.length}）`).quietAction()
-              .id(`chat-citations-${turn.id}`).fontSize(12)
-              .onClick(() => {
+            ActionIcon({ glyph: 'quote', label: this.expandedChatTurn === turn.id ? '收起引用' : `查看引用原文（${turn.citations.length}）`,
+              active: this.expandedChatTurn === turn.id,
+              controlId: `chat-citations-${turn.id}`,
+              onInvoke: () => {
                 if (turn.citations.length > 2 || turn.citations.some((item: ChatCitation) => item.text.length > 160)) {
                   this.showCitations(turn);
                 } else { this.expandedChatTurn = this.expandedChatTurn === turn.id ? '' : turn.id; }
-              })
+              } })
             if (this.expandedChatTurn === turn.id) {
               ForEach(turn.citations, (citation: ChatCitation) => {
                 this.citationCard(turn, citation)
@@ -1554,17 +1800,24 @@ struct Index {
             }
           }
           if (turn.status === 'queued' || turn.status === 'running') {
-            Button('取消回答').quietAction().id(`chat-cancel-${turn.id}`).enabled(!this.account.chatBusy)
-              .onClick(() => { void AccountSync.getInstance().cancelChat(turn.id); })
+            ActionIcon({ glyph: 'stop', label: '取消回答', available: !this.account.chatBusy,
+              controlId: `chat-cancel-${turn.id}`,
+              onInvoke: () => { void AccountSync.getInstance().cancelChat(turn.id); } })
           }
           if (turn.status === 'failed') {
-            Button('重试回答').quietAction().id(`chat-retry-${turn.id}`)
-              .enabled(!this.account.chatBusy && !this.account.chatActive && this.account.chatIsLatest)
-              .onClick(() => { void AccountSync.getInstance().retryChat(turn.id); })
+            ActionIcon({ glyph: 'retry', label: '重试回答',
+              available: !this.account.chatBusy && !this.account.chatActive && this.account.chatIsLatest,
+              controlId: `chat-retry-${turn.id}`,
+              onInvoke: () => { void AccountSync.getInstance().retryChat(turn.id); } })
           }
         }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 8, bottom: 8 })
       }, (turn: ChatTurn) => `${turn.id}:${turn.status}:${turn.scope}:${turn.answer.length}:${turn.citations.length}:${turn.error ?? ''}:${turn.retrieval?.status ?? ''}:${turn.retrieval?.selectedSegments ?? 0}:${turn.retrieval?.totalSegments ?? 0}:${turn.retrieval?.snapshot.throughMs ?? 0}:${this.expandedChatTurn === turn.id}:${this.account.chatBusy}:${this.account.chatActive}:${this.account.chatIsLatest}:${this.account.busy}:${this.account.chatAudioAvailable}`)
       if (this.account.chatError.length > 0) {
+        if (!this.account.chatLoaded) {
+          ActionIcon({ glyph: 'refresh', label: '重新读取对话',
+            controlId: 'chat-reload',
+            onInvoke: () => { void AccountSync.getInstance().refreshChat(); } })
+        }
         Text(this.account.chatError).id('chat-error').fontSize(13).fontColor($r('app.color.yuqu_danger'))
       }
       if (!this.account.chatIsLatest) {
@@ -1590,7 +1843,8 @@ struct Index {
             this.citationCard(turn, citation)
           }, (citation: ChatCitation) => citation.id)
           if (this.citationFilter.length > 0 && this.citationFilter.length < turn.citations.length) {
-            Button('查看全部引用').quietAction().onClick(() => { this.citationFilter = []; })
+            ActionIcon({ glyph: 'quote', label: '查看全部引用',
+              onInvoke: () => { this.citationFilter = []; } })
           }
         }, (turn: ChatTurn) => turn.id)
       }.padding(16).width('100%').alignItems(HorizontalAlign.Start)
@@ -1604,14 +1858,15 @@ struct Index {
         .fontSize(12).fontColor($r('app.color.yuqu_muted'))
       Text(citation.text).copyOption(CopyOptions.InApp).lineHeight(22).fontSize(14).width('100%')
       Row({ space: 6 }) {
-        Button('查看上下文').quietAction().fontSize(12).layoutWeight(1)
-          .onClick(() => { this.showTranscript(); void AccountSync.getInstance().showContext(citation.startMs); })
-        Button('问这段').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chatBusy)
-          .onClick(() => { this.citationSheetOpen = false; AccountSync.getInstance().askCitation(turn.id, citation.id); })
+        ActionIcon({ glyph: 'context', label: '查看上下文', wide: true,
+          onInvoke: () => { void AccountSync.getInstance().showContext(citation.startMs); this.showTranscript(); } }).layoutWeight(1)
+        ActionIcon({ glyph: 'chat', label: '问这段', available: !this.account.chatBusy && !this.account.chatUnconfirmed,
+          wide: true,
+          onInvoke: () => { this.citationSheetOpen = false; AccountSync.getInstance().askCitation(turn.id, citation.id); } }).layoutWeight(1)
       }.width('100%')
-      Button('回听这一段').quietAction().id(`chat-replay-${turn.id}-${citation.id}`).fontSize(12)
-        .enabled(!this.account.busy && this.account.chatAudioAvailable)
-        .onClick(() => { this.citationSheetOpen = false; void AccountSync.getInstance().playCitation(turn.id, citation.id); })
+      ActionIcon({ glyph: 'play', label: '回听这一段', available: !this.account.busy && this.account.chatAudioAvailable,
+        controlId: `chat-replay-${turn.id}-${citation.id}`,
+        onInvoke: () => { this.citationSheetOpen = false; void AccountSync.getInstance().playCitation(turn.id, citation.id); } })
       if (!this.account.chatAudioAvailable) {
         Text('音频已清理或状态未确认，仍可查看原文').fontSize(12).fontColor($r('app.color.yuqu_muted'))
       }
@@ -1622,31 +1877,36 @@ struct Index {
   private chatOptions() {
     Scroll() {
       Column({ space: 12 }) {
-        Text('提问方式').fontSize(20).fontWeight(FontWeight.Bold)
         if (this.account.readingMediaVersionId.length > 0) {
-          Button('回到当前播放节目提问').quietAction().enabled(!this.account.chatBusy)
-            .onClick(() => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow(); })
+          ActionIcon({ glyph: 'returning', label: '回到当前播放节目提问', available: !this.account.chatBusy,
+            onInvoke: () => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow(); } })
         } else {
+          if (this.account.chatDraft.length > 0) {
+            Text('已保留输入内容。清空后可填入快捷问题。').fontSize(13).fontColor($r('app.color.yuqu_muted'))
+          }
+          Text('范围 · ' + this.chatScope(this.account.chatScope)).fontSize(13).fontColor($r('app.color.yuqu_muted'))
           Row({ space: 6 }) {
             ForEach(['near', 'until', 'all'], (scope: string) => {
-              Button(this.chatScope(scope)).quietAction().id(`chat-scope-${scope}`).layoutWeight(1).fontSize(12)
-                .backgroundColor(this.account.chatScope === scope ? $r('app.color.yuqu_accent_soft') : $r('app.color.yuqu_subtle'))
-                .fontColor(this.account.chatScope === scope ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_ink'))
-                .enabled(!this.account.chatBusy)
-                .onClick(() => { this.chatOptionsOpen = false; AccountSync.getInstance().setChatScope(scope); })
+              ActionIcon({ glyph: scope === 'near' ? 'context' : scope === 'until' ? 'until' : 'all', label: this.chatScope(scope),
+                active: this.account.chatScope === scope, available: !this.account.chatBusy, wide: true,
+                controlId: `chat-scope-${scope}`,
+                onInvoke: () => { this.chatOptionsOpen = false; AccountSync.getInstance().setChatScope(scope); } }).layoutWeight(1)
             }, (scope: string) => `${scope}:${this.account.chatScope}:${this.account.chatBusy}`)
           }.width('100%')
           Row({ space: 6 }) {
-            Button('解释刚才').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chatBusy)
-              .onClick(() => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow('刚才这段是什么意思？'); })
-            Button('概括刚才').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chatBusy)
-              .onClick(() => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow('请概括刚才这段的要点。'); })
-            Button('问现在听到的').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.chatBusy)
-              .onClick(() => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow(); })
+            ActionIcon({ glyph: 'explain', label: '解释刚才',
+              available: !this.account.chatBusy && !this.account.chatDraft.length, wide: true,
+              onInvoke: () => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow('刚才这段是什么意思？'); } }).layoutWeight(1)
+            ActionIcon({ glyph: 'summary', label: '概括刚才',
+              available: !this.account.chatBusy && !this.account.chatDraft.length, wide: true,
+              onInvoke: () => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow('请概括刚才这段的要点。'); } }).layoutWeight(1)
+            ActionIcon({ glyph: 'moment', label: '问现在听到的', available: !this.account.chatBusy, wide: true,
+              onInvoke: () => { this.chatOptionsOpen = false; AccountSync.getInstance().askNow(); } }).layoutWeight(1)
           }.width('100%')
         }
-        Button('检索整期文稿').quietAction().id('chat-retrieval').fontSize(12).width('100%').enabled(!this.account.chatBusy)
-          .onClick(() => { this.chatOptionsOpen = false; AccountSync.getInstance().askRetrieval(); })
+        ActionIcon({ glyph: 'search', label: '检索整期文稿', available: !this.account.chatBusy, wide: true,
+          controlId: 'chat-retrieval',
+          onInvoke: () => { this.chatOptionsOpen = false; AccountSync.getInstance().askRetrieval(); } })
         if (!this.account.chatRetrievalOnline) {
           Text('整期检索 AI 暂未连接，有相关原文的问题会排队等待。').fontSize(12).fontColor($r('app.color.yuqu_muted')).width('100%')
         }
@@ -1659,9 +1919,13 @@ struct Index {
     Column({ space: 4 }) {
       Row({ space: 8 }) {
         Text(this.account.chatAnchorLabel.length > 0 ? this.account.chatAnchorLabel :
-          this.account.readingMediaVersionId.length > 0 ? '独立阅读：选择片段或检索整期文稿后提问' : '开始输入时固定当前位置').id('chat-anchor').fontSize(13).fontColor($r('app.color.yuqu_ink')).layoutWeight(1)
-        Button('提问方式').quietAction().id('chat-options').fontSize(13).onClick(() => { this.chatOptionsOpen = true; })
-          .bindSheet($$this.chatOptionsOpen, this.chatOptions(), { height: SheetSize.MEDIUM, dragBar: true, backgroundColor: $r('app.color.yuqu_surface') })
+          this.account.readingMediaVersionId.length > 0 ? '独立阅读：选择片段或检索整期文稿后提问' : '开始输入时固定当前位置').id('chat-anchor').fontSize(13).fontColor($r('app.color.yuqu_muted')).layoutWeight(1)
+        ActionIcon({ glyph: 'settings', label: '提问方式', active: this.chatOptionsOpen,
+          available: !this.account.chatBusy && !this.account.chatUnconfirmed,
+          controlId: 'chat-options',
+          onInvoke: () => { this.chatOptionsOpen = true; } })
+          .bindSheet($$this.chatOptionsOpen, this.chatOptions(), { height: SheetSize.MEDIUM, dragBar: true,
+            showClose: true, title: { title: '提问方式' }, backgroundColor: $r('app.color.yuqu_surface') })
       }.width('100%')
       Row({ space: 8 }) {
         TextArea({ text: this.account.chatDraft, placeholder: '刚才这段是什么意思？' }).id('chat-question')
@@ -1670,14 +1934,21 @@ struct Index {
           .border({ width: 1, color: this.inputFocused ? $r('app.color.yuqu_accent') : $r('app.color.yuqu_line') })
           .onFocus(() => { this.followComposerResize = this.chatScroller.isAtEnd(); this.inputFocused = true; })
           .onBlur(() => { this.inputFocused = false; this.followComposerResize = false; })
-          .enabled(!this.account.chatBusy && this.account.chatIsLatest)
+          .enabled(!this.account.chatBusy && this.account.chatIsLatest && !this.account.chatUnconfirmed)
           .onChange((value: string) => { AccountSync.getInstance().setChatDraft(value); })
-        Button(this.account.chatBusy ? '提交中…' : this.account.chatUnconfirmed ? '重新确认发送' : '发送').quietAction()
-          .id('chat-send').height(44).backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary')).enabled(this.account.chatCanSend)
-          .onClick(() => { void AccountSync.getInstance().sendChat(); })
+        ActionIcon({ glyph: this.account.chatUnconfirmed ? 'retry' : 'send', label: this.account.chatBusy ? '提交中…' : this.account.chatUnconfirmed ? '重新确认发送' : '发送',
+          primary: true, pending: this.account.chatBusy, available: this.account.chatCanSend,
+          controlId: 'chat-send',
+          onInvoke: () => { void AccountSync.getInstance().sendChat(); } })
       }.width('100%')
       if (this.account.chatUnconfirmed) {
-        Text(this.account.chatScope === 'retrieval' ? '上次发送结果未确认，重发会沿用同一问题和整期检索范围。' : '上次发送结果未确认，重发会沿用同一问题和原播放位置。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
+        Row({ space: 6 }) {
+          Text('上次发送未确认。重试沿用原问题和范围，改写后将作为新问题发送。')
+            .fontSize(12).fontColor($r('app.color.yuqu_muted')).layoutWeight(1)
+          ActionIcon({ glyph: 'edit', label: '改写问题', available: !this.account.chatBusy && this.account.chatIsLatest,
+            controlId: 'chat-edit-unconfirmed',
+            onInvoke: () => { AccountSync.getInstance().editUnconfirmed(); } })
+        }.width('100%')
       } else if (this.account.chatActive) {
         Text('当前回答完成或取消后，可以继续提问。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
       }
@@ -1687,17 +1958,17 @@ struct Index {
 
   @Builder
   private libraryTab(section: string, title: string, id: string) {
-    Button(title).quietAction().id(id).layoutWeight(1)
-      .fontColor(this.section === section ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_muted'))
-      .backgroundColor(this.section === section ? $r('app.color.yuqu_accent_soft') : $r('app.color.yuqu_surface'))
-      .accessibilitySelected(this.section === section)
-      .onClick(() => { if (this.section !== section) this.switchSection(section); })
+    ActionIcon({ glyph: section === 'library' ? 'episodes' : section === 'books' ? 'book' : 'saved', label: title,
+      active: this.section === section, wide: true,
+      controlId: id,
+      onInvoke: () => { if (this.section !== section) this.switchSection(section); } }).layoutWeight(1)
   }
 
   @Builder
   private libraryTabs() {
-    Row({ space: 4 }) {
+    Row() {
       this.libraryTab('library', '节目', 'library-episodes')
+      this.libraryTab('books', '书籍', 'library-books')
       this.libraryTab('saved', '收藏', 'library-saved')
     }.width('100%').padding({ left: 16, right: 16, top: 2, bottom: 6 })
       .accessibilityRole(AccessibilityRoleType.TAB_BAR)
@@ -1719,13 +1990,12 @@ struct Index {
         } else {
           Blank().layoutWeight(1)
         }
-        Button('添加').id('library-toggle').height(44).fontSize(14)
-          .padding({ left: 18, right: 18 }).borderRadius(22)
-          .backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary'))
-          .accessibilityText('添加音频、播客、B 站或抖音资料')
-          .onClick(() => {
+        ActionIcon({ glyph: 'add', label: '添加音频、播客、B 站或抖音资料',
+          primary: true,
+          controlId: 'library-toggle',
+          onInvoke: () => {
             this.importOpen = true;
-          })
+          } })
           .bindSheet($$this.importOpen, this.libraryImportSheet(), {
             height: SheetSize.LARGE,
             dragBar: true,
@@ -1744,10 +2014,13 @@ struct Index {
         }
       }
 
-      if (this.account.libraryItems.length === 0 && !this.account.libraryBusy) {
+      if (this.account.libraryItems.length === 0 && this.account.libraryError && !this.importOpen) {
+        ActionIcon({ glyph: 'retry', label: '重新读取节目', available: !this.account.libraryBusy,
+          onInvoke: () => { void AccountSync.getInstance().refreshLibrary(); } })
+      } else if (this.account.libraryItems.length === 0 && !this.account.libraryBusy) {
         Column({ space: 8 }) {
           Text('从一段想听的内容开始').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.yuqu_ink'))
-          Text('点击“添加”粘贴链接。音频就绪后可以收听，转写的文稿可用于提问。')
+          Text('可以粘贴节目链接。音频就绪后可以收听，转写的文稿可用于提问。')
             .fontSize(14).lineHeight(23).fontColor($r('app.color.yuqu_muted')).textAlign(TextAlign.Center)
         }.width('100%').padding({ top: 36, bottom: 36, left: 20, right: 20 })
           .backgroundColor($r('app.color.yuqu_surface')).borderRadius(16)
@@ -1756,15 +2029,16 @@ struct Index {
       ForEach(this.account.libraryItems, (item: LibraryItem) => {
         Column({ space: 12 }) {
           Row({ space: 8 }) {
-            Text(item.title).fontSize(17).fontWeight(FontWeight.Medium).lineHeight(25)
+            Text(item.title).fontSize(19).fontWeight(FontWeight.Medium).lineHeight('26fp')
               .fontColor($r('app.color.yuqu_ink')).layoutWeight(1)
             if (item.deletable === true) {
-              Button('⋯').id(`library-manage-${item.mediaVersionId}`).width(44).height(44).padding(0)
-                .fontSize(23).backgroundColor(Color.Transparent).fontColor($r('app.color.yuqu_muted'))
-                .accessibilityText(`管理 ${item.title}`).enabled(!this.account.libraryBusy)
-                .bindMenu(this.libraryItemMenu(item))
+              ActionIcon({ glyph: 'more', label: `管理 ${item.title}`, active: this.menuMedia === item.mediaVersionId,
+                available: !this.account.libraryBusy,
+                controlId: `library-manage-${item.mediaVersionId}`,
+                onInvoke: () => { this.menuMedia = this.menuMedia === item.mediaVersionId ? '' : item.mediaVersionId; } })
             }
           }.width('100%').alignItems(VerticalAlign.Top)
+          if (item.deletable === true && this.menuMedia === item.mediaVersionId) this.libraryItemMenu(item)
           Text(`${this.formatTime(item.durationMs)} · ${item.audioAvailable === false ? '音频已清理' : this.formatBytes(item.byteSize ?? 0)}`)
             .fontSize(12).fontColor($r('app.color.yuqu_muted'))
           if (this.libraryTranscriptLabel(item).length > 0) {
@@ -1772,19 +2046,17 @@ struct Index {
               .fontColor($r('app.color.yuqu_muted'))
           }
           Row({ space: 10 }) {
-            Button('查看文稿').id(`library-read-${item.mediaVersionId}`).layoutWeight(1).height(44)
-              .fontSize(14).borderRadius(12).backgroundColor($r('app.color.yuqu_subtle'))
-              .fontColor($r('app.color.yuqu_ink'))
-              .onClick(() => { this.showTranscript(); AccountSync.getInstance().selectReading(item.mediaVersionId); })
-            Button('播放').id(`library-play-${item.mediaVersionId}`).layoutWeight(1).height(44)
-              .fontSize(14).borderRadius(12).backgroundColor($r('app.color.yuqu_accent_soft'))
-              .fontColor($r('app.color.yuqu_accent_ink'))
-              .enabled(!this.account.busy && !this.account.libraryBusy && item.audioAvailable !== false)
-              .onClick(() => { void AccountSync.getInstance().takeover(item.mediaVersionId); })
+            ActionIcon({ glyph: 'document', label: '查看文稿' + item.title, wide: true,
+              controlId: `library-read-${item.mediaVersionId}`,
+              onInvoke: () => { this.openEpisode(item.mediaVersionId); } }).layoutWeight(1)
+            ActionIcon({ glyph: 'device', label: (item.audioAvailable === false ? '音频已清理' : '在本机播放') + item.title,
+              available: !this.account.busy && !this.account.libraryBusy && item.audioAvailable !== false,
+              wide: true,
+              controlId: `library-play-${item.mediaVersionId}`,
+              onInvoke: () => { void AccountSync.getInstance().takeover(item.mediaVersionId); } }).layoutWeight(1)
           }.width('100%')
-        }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
-          .backgroundColor($r('app.color.yuqu_surface')).borderRadius(16)
-          .border({ width: 1, color: $r('app.color.yuqu_line') })
+        }.width('100%').padding({ bottom: 16 }).alignItems(HorizontalAlign.Start)
+          .border({ width: { bottom: 0.5 }, color: $r('app.color.yuqu_line') })
       }, (item: LibraryItem) => `${item.mediaVersionId}:${item.title}:${item.audioAvailable}:${item.byteSize}:${item.deletable}:${this.libraryTranscriptLabel(item)}:${this.account.libraryBusy}:${this.account.busy}`)
 
       if (!this.importOpen && this.account.importJobs.length > 0) {
@@ -1795,16 +2067,18 @@ struct Index {
 
   @Builder
   private libraryItemMenu(item: LibraryItem) {
-    Menu() {
+    Row({ space: 10 }) {
       if (item.audioAvailable !== false) {
-        MenuItem({ content: '清理音频' }).id(`library-remove-audio-${item.mediaVersionId}`)
-          .contentFontColor($r('app.color.yuqu_ink')).enabled(!this.account.libraryBusy)
-          .onClick(() => { this.confirmRemoval(item, 'audio'); })
+        ActionIcon({ glyph: 'muted', label: '清理云端音频' + '，' + item.title, available: !this.account.libraryBusy,
+          wide: true,
+          controlId: `library-remove-audio-${item.mediaVersionId}`,
+          onInvoke: () => { this.menuMedia = ''; this.confirmRemoval(item, 'audio'); } }).layoutWeight(1)
       }
-      MenuItem({ content: '删除整期' }).id(`library-remove-all-${item.mediaVersionId}`)
-        .contentFontColor($r('app.color.yuqu_danger')).enabled(!this.account.libraryBusy)
-        .onClick(() => { this.confirmRemoval(item, 'all'); })
-    }
+      ActionIcon({ glyph: 'delete', label: '删除云端整期' + '，' + item.title, available: !this.account.libraryBusy,
+        wide: true,
+        controlId: `library-remove-all-${item.mediaVersionId}`,
+        onInvoke: () => { this.menuMedia = ''; this.confirmRemoval(item, 'all'); } }).layoutWeight(1)
+    }.width('100%')
   }
 
   @Builder
@@ -1817,12 +2091,13 @@ struct Index {
             .maxLength(2048).height(48).fontSize(15).borderRadius(12)
             .backgroundColor($r('app.color.yuqu_subtle')).fontColor($r('app.color.yuqu_ink'))
             .placeholderColor($r('app.color.yuqu_muted')).enabled(!this.account.libraryBusy)
-            .onChange((value: string) => { this.importUrl = value; })
-          Button(this.account.libraryBusy ? '正在处理…' : '预览链接').id('library-import-audio')
-            .width('100%').height(46).fontSize(15).borderRadius(12)
-            .backgroundColor($r('app.color.yuqu_primary')).fontColor($r('app.color.yuqu_on_primary'))
-            .enabled(!this.account.libraryBusy && this.importUrl.trim().length > 0)
-            .onClick(() => { void AccountSync.getInstance().previewFeed(this.importUrl); })
+            .onChange((value: string) => { this.editImportUrl(value); })
+            .onSubmit(() => { void AccountSync.getInstance().previewFeed(this.importUrl); })
+          ActionIcon({ glyph: 'upload', label: this.account.libraryBusy ? '正在处理…' : '预览链接',
+            primary: true, pending: this.account.libraryBusy,
+            available: !this.account.libraryBusy && this.importUrl.trim().length > 0, wide: true,
+            controlId: 'library-import-audio',
+            onInvoke: () => { void AccountSync.getInstance().previewFeed(this.importUrl); } })
           Text('抖音和 B 站可粘贴整段分享文本，预览后导入公开视频的独立音轨。每集最多 1 GiB、12 小时。')
             .fontSize(13).lineHeight(21).fontColor($r('app.color.yuqu_muted'))
         }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1839,11 +2114,8 @@ struct Index {
             ForEach(this.account.feedEpisodes, (episode: FeedEpisode) => {
               Row({ space: 12 }) {
                 Text(episode.title).fontSize(15).lineHeight(23).fontColor($r('app.color.yuqu_ink')).layoutWeight(1)
-                Button('导入').height(44).fontSize(14).padding({ left: 16, right: 16 })
-                  .borderRadius(12).backgroundColor($r('app.color.yuqu_accent_soft'))
-                  .fontColor($r('app.color.yuqu_accent_ink')).enabled(!this.account.libraryBusy)
-                  .accessibilityText(`导入 ${episode.title}`)
-                  .onClick(() => { void AccountSync.getInstance().importAudio(episode.url, episode.title); })
+                ActionIcon({ glyph: 'add', label: `导入 ${episode.title}`, available: !this.account.libraryBusy,
+                  onInvoke: () => { void AccountSync.getInstance().importAudio(episode.url, episode.title); } })
               }.width('100%').padding({ top: 8, bottom: 8 })
             }, (episode: FeedEpisode) => `${episode.url}:${episode.title}:${this.account.libraryBusy}`)
           }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1873,16 +2145,13 @@ struct Index {
           if (job.status === 'queued' || job.status === 'failed') {
             Row({ space: 8 }) {
               if (job.status === 'failed' && job.attempts < 3) {
-                Button('重试导入').height(44).fontSize(13).padding({ left: 14, right: 14 }).borderRadius(12)
-                  .backgroundColor($r('app.color.yuqu_accent_soft')).fontColor($r('app.color.yuqu_accent_ink'))
-                  .enabled(!this.account.libraryBusy)
-                  .onClick(() => { void AccountSync.getInstance().retryImport(job.id); })
+                ActionIcon({ glyph: 'retry', label: '重试导入' + '，' + job.title, available: !this.account.libraryBusy,
+                  onInvoke: () => { void AccountSync.getInstance().retryImport(job.id); } })
               }
               if (job.status === 'queued' || job.status === 'failed') {
-                Button('移除任务').id(`library-remove-import-${job.id}`).height(44).fontSize(13)
-                  .padding({ left: 14, right: 14 }).borderRadius(12).backgroundColor($r('app.color.yuqu_surface'))
-                  .fontColor($r('app.color.yuqu_muted')).enabled(!this.account.libraryBusy)
-                  .onClick(() => { this.confirmImportRemoval(job); })
+                ActionIcon({ glyph: 'delete', label: '移除任务' + '，' + job.title, available: !this.account.libraryBusy,
+                  controlId: `library-remove-import-${job.id}`,
+                  onInvoke: () => { this.confirmImportRemoval(job); } })
               }
             }.width('100%')
           }
@@ -1895,8 +2164,12 @@ struct Index {
   @Builder
   private summaryPoint(nodeId: string, point: SummaryPoint, pointIndex: number) {
     Column({ space: 5 }) {
-      Button(`${this.summaryPointExpanded(nodeId, pointIndex) ? '收起依据' : '查看依据'} · ${point.evidenceCount} 条`).quietAction().fontSize(12).width('100%')
-        .onClick(() => { void AccountSync.getInstance().toggleSummaryPoint(nodeId, pointIndex); })
+      Row({ space: 8 }) {
+        Text(String(point.evidenceCount) + ' 条依据').layoutWeight(1).fontSize(13).fontColor($r('app.color.yuqu_muted'))
+        ActionIcon({ glyph: 'quote', label: `${this.summaryPointExpanded(nodeId, pointIndex) ? '收起依据' : '查看依据'} · ${point.evidenceCount} 条`,
+        active: this.summaryPointExpanded(nodeId, pointIndex),
+        onInvoke: () => { void AccountSync.getInstance().toggleSummaryPoint(nodeId, pointIndex); } })
+      }.width('100%')
       Text(point.text).fontSize(14).width('100%')
       if (this.summaryPointExpanded(nodeId, pointIndex) && this.account.summaryEvidenceBusy) Text('正在读取冻结依据…').fontSize(12).fontColor($r('app.color.yuqu_muted'))
       if (this.summaryPointExpanded(nodeId, pointIndex) && this.account.summaryEvidenceError.length > 0) Text(this.account.summaryEvidenceError).fontSize(12).fontColor($r('app.color.yuqu_danger'))
@@ -1905,9 +2178,9 @@ struct Index {
           Column({ space: 4 }) {
             Text(`${this.formatTime(segment.startMs)}–${this.formatTime(segment.endMs)}`).fontSize(12).fontColor($r('app.color.yuqu_muted'))
             Text(segment.text).fontSize(13).width('100%')
-            Button(segment.endMs > segment.startMs ? '回听依据' : '无可播放时长').quietAction().fontSize(12)
-              .enabled(segment.endMs > segment.startMs && this.account.summaryEvidence?.audioAvailable === true && !this.account.readingArchived)
-              .onClick(() => { if (this.account.summaryEvidence !== null) this.playSummaryEvidence(this.account.summaryEvidence, segment); })
+            ActionIcon({ glyph: 'play', label: segment.endMs > segment.startMs ? '回听依据' : '无可播放时长',
+              available: segment.endMs > segment.startMs && this.account.summaryEvidence?.audioAvailable === true && !this.account.readingArchived,
+              onInvoke: () => { if (this.account.summaryEvidence !== null) this.playSummaryEvidence(this.account.summaryEvidence, segment); } })
           }.padding(8).width('100%').backgroundColor($r('app.color.yuqu_subtle')).borderRadius(6).alignItems(HorizontalAlign.Start)
         }, (segment: TranscriptSegment) => `${segment.id}:${segment.startMs}:${segment.endMs}`)
       }
@@ -1921,9 +2194,11 @@ struct Index {
       Text(overview.title).fontSize(14).width('100%')
       Text('按主题阅读全部要点，展开依据可查看冻结原文。').fontSize(12).fontColor($r('app.color.yuqu_muted'))
       ForEach(overview.topics, (topic: SummaryTopic) => {
-        Button(`${this.account.summaryTopicIndex === topic.index ? '收起' : '展开'} · ${topic.title} · ${topic.pointCount} 条要点`).quietAction()
-          .fontSize(13).width('100%').height('auto').padding(10)
-          .onClick(() => { this.openSummaryTopic(topic.index); })
+        Row({ space: 8 }) {
+          Text(topic.title + ' · ' + topic.pointCount + ' 条要点').layoutWeight(1).fontSize(14).fontColor($r('app.color.yuqu_ink'))
+          ActionIcon({ glyph: this.account.summaryTopicIndex === topic.index ? 'collapse' : 'expand', label: `${this.account.summaryTopicIndex === topic.index ? '收起' : '展开'} · ${topic.title} · ${topic.pointCount} 条要点`,
+          onInvoke: () => { this.openSummaryTopic(topic.index); } })
+        }.width('100%')
       }, (topic: SummaryTopic) => `${overview.id}:${topic.index}`)
       if (this.account.summaryTopicIndex >= 0) {
         Column({ space: 8 }) {
@@ -1931,9 +2206,11 @@ struct Index {
           if (this.account.summaryTopicBusy) Text('正在读取主题要点…').fontSize(12).fontColor($r('app.color.yuqu_muted'))
           if (this.account.summaryTopicError.length > 0) {
             Text(this.account.summaryTopicError).fontSize(12).fontColor($r('app.color.yuqu_danger'))
-            Button('重试读取主题').quietAction().fontSize(12).onClick(() => { this.retrySummaryTopic(); })
+            ActionIcon({ glyph: 'retry', label: '重试读取主题',
+              onInvoke: () => { this.retrySummaryTopic(); } })
             if (this.account.summaryTopicCanPrevious) {
-              Button('上一页要点').quietAction().fontSize(12).onClick(() => { this.turnSummaryTopic(false); })
+              ActionIcon({ glyph: 'previous', label: '上一页要点',
+                onInvoke: () => { this.turnSummaryTopic(false); } })
             }
           }
           if (this.account.summaryTopicPage !== null) {
@@ -1945,10 +2222,13 @@ struct Index {
             }, (point: SummaryTopicPoint) => `${point.nodeId}:${point.pointIndex}`)
             Text(`${this.account.summaryTopicPage.after + 1}–${this.account.summaryTopicPage.after + this.account.summaryTopicPage.points.length} / ${this.account.summaryTopicPage.totalPoints} 条要点`).fontSize(12)
             Row({ space: 8 }) {
-              Button('上一页要点').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.summaryTopicBusy && this.account.summaryTopicCanPrevious)
-                .onClick(() => { this.turnSummaryTopic(false); })
-              Button('下一页要点').quietAction().fontSize(12).layoutWeight(1).enabled(!this.account.summaryTopicBusy && this.account.summaryTopicPage?.nextAfter !== null)
-                .onClick(() => { this.turnSummaryTopic(true); })
+              ActionIcon({ glyph: 'previous', label: '上一页要点',
+                available: !this.account.summaryTopicBusy && this.account.summaryTopicCanPrevious, wide: true,
+                onInvoke: () => { this.turnSummaryTopic(false); } }).layoutWeight(1)
+              ActionIcon({ glyph: 'next', label: '下一页要点',
+                available: !this.account.summaryTopicBusy && this.account.summaryTopicPage?.nextAfter !== null,
+                wide: true,
+                onInvoke: () => { this.turnSummaryTopic(true); } }).layoutWeight(1)
             }.width('100%')
           }
         }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_old: Area, area: Area) => { this.alignSummaryTopic(area); })
@@ -1985,9 +2265,10 @@ struct Index {
       TextArea({ text: this.noteDraft, placeholder: '写下自己的备注' }).height(90).maxLength(4000).enabled(!this.account.savedBusy)
         .onChange((value: string) => { this.noteDraft = value; })
       Row({ space: 8 }) {
-        Button('保存备注').quietAction().fontSize(12).enabled(!this.account.savedBusy)
-          .onClick(() => { void this.commitNote(this.editingSaved); })
-        Button('取消').quietAction().fontSize(12).enabled(!this.account.savedBusy).onClick(() => { this.cancelNote(); })
+        ActionIcon({ glyph: 'check', label: '保存备注', available: !this.account.savedBusy,
+          onInvoke: () => { void this.commitNote(this.editingSaved); } })
+        ActionIcon({ glyph: 'close', label: '取消', available: !this.account.savedBusy,
+          onInvoke: () => { this.cancelNote(); } })
       }
     }.padding(12).width('100%').backgroundColor($r('app.color.yuqu_subtle')).borderRadius(10)
   }
@@ -1995,16 +2276,9 @@ struct Index {
 
 @Extend(Button) function quietAction() {
   .fontSize(14)
-  .fontColor($r('app.color.yuqu_ink'))
-  .backgroundColor($r('app.color.yuqu_subtle'))
-  .constraintSize({ minHeight: 40 })
-  .padding({ left: 12, right: 12 })
-  .borderRadius(12)
-}
-
-@Extend(Button) function playerAction(weight: number) {
-  .layoutWeight(weight)
-  .padding({ left: 4, right: 4 })
+  .fontColor($r('app.color.yuqu_accent_ink'))
+  .backgroundColor(Color.Transparent)
   .constraintSize({ minHeight: 44 })
-  .labelStyle({ maxLines: 1, minFontSize: 12, maxFontSize: 14 })
+  .padding({ left: 9, right: 9 })
+  .borderRadius(10)
 }

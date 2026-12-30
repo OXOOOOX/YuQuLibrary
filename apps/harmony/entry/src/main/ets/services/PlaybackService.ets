@@ -1,3 +1,4 @@
+import { DEBUG } from 'BuildProfile';
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
 import { EpisodeLoader } from './EpisodeLoader';
@@ -116,8 +117,8 @@ export class PlaybackService {
   private pendingRate?: number;
   private playbackAllowed: (() => boolean) | undefined = undefined;
   private state: PlaybackViewState = {
-    mediaVersionId: 'fixture-pcm-v1', contentId: 'yuqu-playback-check-v1',
-    title: '两分钟播放验证音频', buffering: false, recovering: false, cacheBytes: 0, cacheStatus: 'idle', cachePercent: 0,
+    mediaVersionId: DEBUG ? 'fixture-pcm-v1' : '', contentId: DEBUG ? 'yuqu-playback-check-v1' : '',
+    title: DEBUG ? '两分钟播放验证音频' : '', buffering: false, recovering: false, cacheBytes: 0, cacheStatus: 'idle', cachePercent: 0,
     ready: false, busy: false, playerState: 'idle', positionMs: 0,
     durationMs: 0, rate: 1, looping: false, backgroundActive: false,
     backgroundStatus: '未申请', foreground: true, error: '', diagnosticIncidentId: '', events: []
@@ -189,8 +190,36 @@ export class PlaybackService {
       if (this.player !== undefined) {
         return;
       }
-      await this.createResources(generation);
+      if (DEBUG) await this.createResources(generation);
     }, true);
+  }
+
+  // Release starts idle. Retire the previous account's requests and metadata
+  // synchronously before any delayed player callbacks can publish them.
+  clearSource(): void {
+    ++this.lifecycleGeneration;
+    this.clearDiagnosticReports();
+    this.cancelRecovery();
+    this.cancelPendingCache();
+    this.finishPreparing(new Error('已退出播放'));
+    this.resetSource();
+    void this.enqueue('停止播放', async () => { await this.disposeResources(); });
+  }
+
+  private resetSource(): void {
+    this.sourceUrl = '';
+    this.sourceToken = '';
+    this.durationHint = 0;
+    this.state.ready = false;
+    this.state.title = '';
+    this.state.contentId = '';
+    this.state.mediaVersionId = '';
+    this.state.error = '';
+    this.state.events = [];
+    this.state.looping = false;
+    this.state.rate = 1;
+    this.state.positionMs = 0;
+    this.state.durationMs = 0;
   }
 
   reload(): Promise<void> {
@@ -214,10 +243,11 @@ export class PlaybackService {
 
   async loadMedia(contentId: string, mediaVersionId: string, title: string,
     baseUrl: string = '', token: string = '', durationMs: number = 0): Promise<void> {
-    const fixture: boolean = mediaVersionId === 'fixture-pcm-v1' && contentId === 'yuqu-playback-check-v1';
+    const fixture: boolean = DEBUG && mediaVersionId === 'fixture-pcm-v1' && contentId === 'yuqu-playback-check-v1';
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(mediaVersionId) || !/^[A-Za-z0-9_-]{1,100}$/.test(contentId)) {
       throw new Error('音频标识无效');
     }
+    if (!DEBUG && baseUrl !== 'https://fish.sdspeed.com.cn') throw new Error('音频服务地址无效');
     if (!fixture && (!/^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(baseUrl) &&
       !/^http:\/\/(127\.0\.0\.1|localhost)(:[0-9]{1,5})?$/.test(baseUrl))) {
       throw new Error('音频服务地址无效');
@@ -346,6 +376,7 @@ export class PlaybackService {
 
   release(): Promise<void> {
     this.closing = true;
+    if (!DEBUG) this.resetSource();
     this.clearDiagnosticReports();
     this.cancelRecovery();
     this.cancelPendingCache();
@@ -1264,7 +1295,7 @@ export class PlaybackService {
 
   private requirePlayer(): media.AVPlayer {
     if (this.player === undefined || !this.state.ready) {
-      throw new Error('播放器尚未就绪，请等待或重新加载样本。');
+      throw new Error('播放器尚未就绪，请稍后重试。');
     }
     return this.player;
   }
@@ -1294,7 +1325,7 @@ export class PlaybackService {
   private reportError(action: string, error: BusinessError): void {
     const code: string = error.code === undefined ? '' : ` (${error.code})`;
     // Network SDK errors may contain URLs. Never expose media request credentials in UI/logs.
-    this.state.error = this.sourceUrl.length > 0 ? `${action}失败${code}，请检查连接后重试` : `${action}失败${code}：${error.message}`;
+    this.state.error = !DEBUG || this.sourceUrl.length > 0 ? `${action}失败${code}，请检查连接后重试` : `${action}失败${code}：${error.message}`;
     this.log(this.state.error);
     hilog.error(0x1000, 'YuQuPlayback', '%{public}s', this.state.error);
   }

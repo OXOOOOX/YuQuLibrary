@@ -28,9 +28,16 @@ async function run(script, args) {
   });
 }
 console.log(`使用 DevEco ${environment.kind === 'studio' ? environment.studioVersion : 'Command Line Tools'} / SDK ${environment.sdkInfo.version} ${environment.sdkInfo.releaseType}`);
-await import('./generate-audio-fixture.mjs');
-await run(environment.ohpm, ['install', '--all']);
 const appPackage = process.argv.includes('--app');
+function checkReleaseResources() {
+  if (appPackage && existsSync(join(cwd, 'entry/src/main/resources/rawfile/playback-check.wav'))) {
+    throw new Error('检测到调试试听音频，请在不含该样本的干净工程中构建 Release APP。');
+  }
+}
+if (!appPackage) await import('./generate-audio-fixture.mjs');
+checkReleaseResources();
+await run(environment.ohpm, ['install', '--all']);
+checkReleaseResources();
 await run(environment.hvigor, ['--mode', appPackage ? 'project' : 'module', '-p', 'product=default',
   ...(!appPackage ? ['-p', 'module=entry@default'] : []),
   '-p', `buildMode=${appPackage ? 'release' : 'debug'}`, ...(process.argv.includes('--clean') ? ['clean'] : []),

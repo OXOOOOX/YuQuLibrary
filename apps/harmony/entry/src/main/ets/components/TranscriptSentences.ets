@@ -122,13 +122,13 @@ export struct TranscriptSentences {
     Column() {
       ForEach(this.segments, (sentence: TranscriptSegment) => {
         Row({ space: 8 }) {
-          Text(this.time(sentence.startMs)).width(44).fontSize(12)
+          Text(this.time(sentence.startMs)).width('48fp').fontSize(12).padding({ top: 5 })
             .fontColor(this.activeId === sentence.id ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_muted'))
           Column({ space: 2 }) {
             if (this.searchId === sentence.id || this.chapterId === sentence.id) {
               Text(this.searchId === sentence.id ? '搜索命中' : '章节起点').fontSize(12).fontColor($r('app.color.yuqu_muted'))
             }
-            Text(sentence.text).fontSize(16).lineHeight(25)
+            Text(sentence.text).fontSize(17).lineHeight('28fp')
               .fontWeight(this.activeId === sentence.id ? FontWeight.Medium : FontWeight.Regular)
               .fontColor(this.activeId === sentence.id ? $r('app.color.yuqu_accent_ink') : $r('app.color.yuqu_ink'))
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -139,7 +139,7 @@ export struct TranscriptSentences {
           .border({ width: { left: 3 }, color: this.activeId === sentence.id ? $r('app.color.yuqu_accent_ink') : Color.Transparent })
           .backgroundColor(this.selectedIds.includes(sentence.id) ? $r('app.color.yuqu_accent_soft') :
             this.activeId === sentence.id || this.searchId === sentence.id || this.chapterId === sentence.id ?
-            $r('app.color.yuqu_subtle') : $r('app.color.yuqu_surface'))
+            $r('app.color.yuqu_subtle') : Color.Transparent)
           .accessibilityGroup(true).accessibilitySelected(this.selectedIds.includes(sentence.id))
           .accessibilityText(`${this.time(sentence.startMs)}，${this.activeId === sentence.id ? '当前播放，' : ''}${sentence.text}`)
           .accessibilityDescription(this.selectedIds.length > 0 ? '点按调整所选范围' : this.canPlay ? '点按从此播放，长按选择' : '长按选择')

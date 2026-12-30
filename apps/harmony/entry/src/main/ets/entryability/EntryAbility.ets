@@ -10,7 +10,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     // The service belongs to the ability, not to a page that can disappear.
     void PlaybackService.getInstance().initialize(this.context);
-    void AccountSync.getInstance().initialize();
+    void AccountSync.getInstance().initialize(this.context.filesDir);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
